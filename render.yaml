@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: formatkeep-ocr
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: ALLOW_DEMO_PAYMENT
+        value: "true"
+      - key: GEMINI_API_KEY
+        sync: false

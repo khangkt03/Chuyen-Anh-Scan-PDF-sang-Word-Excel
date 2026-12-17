@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pydantic
+python-multipart
+python-docx
+openpyxl
+pymupdf
+pillow
+numpy
+onnxruntime
+rapidocr==3.10.1
+opencv-python-headless
+pyclipper
+shapely
+google-genai
+pytest

@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="vi" data-type="software">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="FormatKeep OCR chuyển ảnh scan và PDF tiếng Việt sang Word (.docx) và Excel (.xlsx) giữ nguyên tiêu đề 2 cột, định dạng chữ và bảng gộp ô." />
+  <meta name="page-type" content="software" />
+  <meta name="site-kind" content="software" />
+  <title>FormatKeep OCR — Chuyển Ảnh Scan &amp; PDF sang Word, Excel giữ nguyên Format</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css?v=20261217_5" />
+</head>
+<body>
+  <a class="skip-link" href="#mainContent">Chuyển đến nội dung chính</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <div class="brand-mark" aria-hidden="true">FK</div>
+        <div>
+          <div class="brand-name">FormatKeep OCR</div>
+          <div class="brand-sub">Số hóa tài liệu hành chính &amp; bảng biểu</div>
+        </div>
+      </a>
+
+      <nav class="nav-links" aria-label="Điều hướng chính">
+        <a href="#studio">Công cụ</a>
+        <a href="#features">Khác biệt</a>
+        <a href="#pricing">Bảng giá</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="btnSettings" class="btn btn-ghost" type="button" title="Cấu hình Gemini Vision API Key">
+          <span id="engineDot" class="dot dot-amber" aria-hidden="true"></span>
+          <span id="engineLabel">Offline VietOCR (Tiếng Việt + Bảng)</span>
+        </button>
+
+        <div class="credit-pill" id="creditPill">
+          <span class="credit-label">Lượt:</span>
+          <strong id="creditCount">3</strong>
+        </div>
+
+        <button id="btnOpenTopup" class="btn btn-primary" type="button">
+          + Nạp Xu (VietQR)
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="mainContent">
+    <!-- Hero Section -->
+    <section id="top" class="hero">
+      <div class="hero-inner">
+        <div class="hero-badge">Chuẩn tiếng Việt UTF-8 • Giữ nguyên Bảng gộp ô &amp; Tiêu đề 2 cột</div>
+        <h1>Chuyển Ảnh Scan &amp; PDF sang Word, Excel</h1>
+        <div class="hero-cta">
+          <a href="#studio" class="btn btn-primary btn-hero">Tải tài liệu lên ngay</a>
+          <button id="btnSampleCongVan" class="btn btn-outline btn-hero" type="button">Thử mẫu Công văn</button>
+          <button id="btnSampleKhaoSat" class="btn btn-outline btn-hero" type="button">Thử mẫu Phiếu khảo sát</button>
+        </div>
+        <div class="hero-metrics">
+          <div><strong>Times New Roman 13pt</strong><span>Chuẩn văn bản hành chính VN</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Studio Workspace -->
+    <section id="studio" class="studio-section" aria-label="Không gian chuyển đổi tài liệu">
+      <div id="offlineNotice" class="hidden" aria-hidden="true"></div>
+
+      <div class="workspace">
+        <!-- Left: Upload & Source Preview -->
+        <div class="pane pane-source">
+          <div class="pane-header">
+            <h2>1. Tài liệu gốc (Ảnh / PDF)</h2>
+            <span class="hint">PNG, JPG, WEBP, PDF (Không giới hạn dung lượng)</span>
+          </div>
+
+          <div id="dropzone" class="dropzone" aria-label="Vùng kéo thả tài liệu">
+            <label class="sr-only" for="fileInput">Chọn tệp ảnh hoặc PDF để chuyển đổi</label>
+            <input id="fileInput" class="sr-only" type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.tiff,.pdf" />
+            <div id="dropEmpty" class="drop-empty">
+              <div class="drop-icon" aria-hidden="true">📄</div>
+              <p class="drop-title">Kéo thả ảnh chụp, file scan hoặc PDF vào đây</p>
+              <p class="drop-desc">Hoặc chọn 1 trong 2 nút "Thử mẫu" ở trên để xem kết quả ngay.</p>
+              <button id="btnChooseFile" class="btn btn-outline" type="button">Chọn file từ máy</button>
+            </div>
+            <div id="sourcePreviewWrap" class="source-preview-wrap hidden">
+              <div class="source-bar">
+                <span id="selectedFileName" class="file-name"></span>
+                <button id="btnChangeFile" class="btn btn-ghost btn-sm" type="button">Đổi file khác</button>
+              </div>
+              <img id="sourceImg" class="source-img hidden" alt="Xem trước tài liệu gốc" />
+              <iframe id="sourcePdfFrame" class="source-pdf-frame hidden" title="Xem trước tài liệu PDF"></iframe>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <div id="pdfRangeBar" class="pdf-range-bar hidden">
+              <label class="range-check">
+                <input id="chkAllPages" type="checkbox" checked />
+                <span>Chuyển toàn bộ trang</span>
+              </label>
+              <div id="customRangeInputs" class="range-inputs hidden">
+                <span>Từ trang</span>
+                <input id="pageFromInput" class="range-num" type="number" min="1" placeholder="1" aria-label="Từ trang" />
+                <span>đến</span>
+                <input id="pageToInput" class="range-num" type="number" min="1" placeholder="Cuối" aria-label="Đến trang" />
+              </div>
+            </div>
+            <div class="convert-group">
+              <label class="sr-only" for="outputFormatSelect">Chọn định dạng xuất</label>
+              <select id="outputFormatSelect" class="format-select" aria-label="Chọn định dạng xuất">
+                <option value="docx">Định dạng: Word (.docx)</option>
+                <option value="xlsx">Định dạng: Excel (.xlsx)</option>
+              </select>
+              <button id="btnConvert" class="btn btn-primary btn-lg btn-convert" type="button" disabled>
+                <span id="convertSpinner" class="spinner hidden" aria-hidden="true"></span>
+                <span id="convertBtnText">Chuyển đổi sang Word (.docx)</span>
+                <span id="convertDots" class="loading-dots hidden" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+              </button>
+            </div>
+            <div id="progressWrap" class="progress-wrap hidden" aria-live="polite">
+              <div class="progress-track"><div id="progressFill" class="progress-fill" style="width: 0%"></div></div>
+              <span id="progressPct" class="progress-pct">0%</span>
+              <span id="progressTime" class="progress-time">0.0s</span>
+            </div>
+            <div id="statusMsg" class="status-msg" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- Right: Live Reconstructed Preview & Download -->
+        <div class="pane pane-output">
+          <div class="pane-header">
+            <div class="tab-bar" role="tablist" aria-label="Chế độ xem kết quả">
+              <button id="tabBtnWord" class="tab-btn active" data-tab="word" type="button" role="tab" aria-selected="true" aria-controls="tabWord" tabindex="0">Xem trước Word</button>
+              <button id="tabBtnExcel" class="tab-btn" data-tab="excel" type="button" role="tab" aria-selected="false" aria-controls="tabExcel" tabindex="-1">Bảng Excel</button>
+              <button id="tabBtnHistory" class="tab-btn" data-tab="history" type="button" role="tab" aria-selected="false" aria-controls="tabHistory" tabindex="-1">Lịch sử</button>
+            </div>
+            <div class="download-group">
+              <button id="btnCompareToggle" class="btn btn-outline btn-sm hidden" type="button">Đối chiếu bản gốc</button>
+              <button id="btnDownloadDocx" class="btn btn-emerald btn-sm" type="button" disabled>Tải Word (.docx)</button>
+              <button id="btnDownloadXlsx" class="btn btn-outline btn-sm" type="button" disabled>Tải Excel (.xlsx)</button>
+            </div>
+          </div>
+
+          <div id="compareLayout" class="compare-layout">
+            <div id="compareSourcePane" class="compare-source hidden">
+              <div class="compare-label">Tài liệu gốc</div>
+              <img id="compareImg" class="compare-img hidden" alt="Bản gốc để đối chiếu" />
+              <iframe id="comparePdfFrame" class="compare-pdf-frame hidden" title="Bản gốc PDF để đối chiếu"></iframe>
+            </div>
+            <div class="compare-output">
+
+          <div id="tabWord" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnWord" tabindex="0">
+            <div id="outputEmpty" class="output-empty">
+              <p>Bản xem trước Word sẽ hiển thị tại đây sau khi chuyển đổi.</p>
+            </div>
+            <div id="docPreview" class="doc-preview hidden"></div>
+          </div>
+
+          <div id="tabExcel" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnExcel" tabindex="0" hidden>
+            <div id="excelEmpty" class="output-empty">
+              <p>Các bảng biểu trích xuất được sẽ hiển thị tại đây dạng lưới Excel.</p>
+            </div>
+            <div id="excelPreview" class="excel-preview hidden"></div>
+          </div>
+
+          <div id="tabHistory" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnHistory" tabindex="0" hidden>
+            <div id="historyList" class="history-list">
+              <p class="hint">Chưa có tài liệu nào được chuyển đổi trong phiên này.</p>
+            </div>
+          </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison / Value Section -->
+    <section id="features" class="section-wrap">
+      <div class="section-head">
+        <h2>Vì sao không bị hư format như các công cụ OCR miễn phí?</h2>
+        <p>Khác biệt nằm ở bước tái tạo cấu trúc tài liệu trước khi xuất file Word &amp; Excel.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="feature-card">
+          <div class="feature-tag">01 • Bố cục 2 cột</div>
+          <h3>Giữ nguyên Quốc hiệu &amp; Tiêu ngữ</h3>
+          <p>Tự động nhận diện phần đầu công văn/tờ trình dạng 2 cột không viền, căn giữa đúng chuẩn văn bản hành chính Việt Nam.</p>
+        </article>
+        <article class="feature-card">
+          <div class="feature-tag">02 • Ma trận bảng</div>
+          <h3>Chuẩn xác từng ô gộp Rowspan / Colspan</h3>
+          <p>Các bảng khảo sát nhiều tầng hoặc dòng "Tổng cộng" gộp nhiều cột được dựng lại bằng XML chuẩn, không bị xô lệch cột khi mở bằng Word/Excel.</p>
+        </article>
+        <article class="feature-card">
+          <div class="feature-tag">03 • Tiếng Việt UTF-8</div>
+          <h3>Không lỗi dấu, giữ nguyên dấu chấm điền</h3>
+          <p>Bảo toàn 100% dấu tiếng Việt (<code>ă, â, đ, ê, ô, ơ, ư</code>), định dạng in đậm, in nghiêng và các dòng chấm khuyết (<code>.....</code>).</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Pricing Section -->
+    <section id="pricing" class="section-wrap">
+      <div class="section-head">
+        <h2>Bảng giá theo lượt dùng — Thanh toán VietQR</h2>
+        <p>Tặng sẵn <strong>3 lượt miễn phí</strong> để kiểm chứng chất lượng. Nạp thêm bằng mã QR ngân hàng, cộng lượt tự động ngay lập tức.</p>
+      </div>
+      <div id="landingPricingGrid" class="pricing-grid"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <div><strong>FormatKeep OCR Studio</strong> — Chuyển Ảnh Scan &amp; PDF sang Word, Excel giữ nguyên bố cục.</div>
+      <div>Hỗ trợ: PNG, JPG, WEBP, PDF • Tích hợp thanh toán VietQR (SePay / PayOS)</div>
+    </div>
+  </footer>
+
+  <!-- Settings Modal -->
+  <div id="modalSettings" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalSettingsTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modalSettingsTitle">Cấu hình Engine Vision AI</h2>
+        <button class="btn-close" data-close="modalSettings" type="button" aria-label="Đóng hộp thoại">✕</button>
+      </div>
+      <p class="modal-note">
+        Nhập <strong>Gemini API Key</strong> (lấy miễn phí tại <code>aistudio.google.com</code>) để bật chế độ <strong>Vision AI</strong> bổ trợ bên cạnh <strong>Offline VietOCR</strong> có sẵn. Key chỉ lưu trên trình duyệt của bạn.
+      </p>
+      <label class="field-label" for="geminiKeyInput">Gemini API Key</label>
+      <input id="geminiKeyInput" class="input" type="password" placeholder="AIzaSy..." />
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modalSettings" type="button">Đóng</button>
+        <button id="btnSaveSettings" class="btn btn-primary" type="button">Lưu cấu hình</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- VietQR Topup Modal -->
+  <div id="modalTopup" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTopupTitle" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2 id="modalTopupTitle">Nạp Xu chuyển đổi bằng VietQR</h2>
+        <button class="btn-close" data-close="modalTopup" type="button" aria-label="Đóng hộp thoại">✕</button>
+      </div>
+      <div id="packageGrid" class="hidden" aria-hidden="true"></div>
+      <label class="field-label" for="packageSelect">Chọn gói nạp Xu</label>
+      <select id="packageSelect" class="format-select" style="width: 100%; margin-bottom: 14px;"></select>
+
+      <div id="qrBox" class="qr-box hidden">
+        <img id="qrImage" class="qr-img" alt="Mã VietQR thanh toán" />
+        <div class="qr-info">
+          <div class="qr-status" id="qrStatus" aria-live="polite">Đang chờ quét mã thanh toán...</div>
+          <p><strong>Số tiền:</strong> <span id="qrAmount"></span></p>
+          <p><strong>Nội dung CK:</strong> <code id="qrMemo"></code></p>
+          <p class="modal-note">Mở app ngân hàng bất kỳ quét mã QR, số tiền &amp; nội dung sẽ tự điền. Hệ thống tự cộng lượt ngay khi tiền vào.</p>
+          <button id="btnDemoConfirm" class="btn btn-amber hidden" type="button">
+            Xác nhận thanh toán thử (Demo)
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js?v=20261217_5"></script>
+</body>
+</html>
