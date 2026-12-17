@@ -18,7 +18,10 @@ class ParagraphBlock(BaseModel):
     space_before_pt: float = 0.0
     space_after_pt: float = 4.0
     indent_left_pt: float = 0.0
+    first_line_indent_pt: float = 0.0
     bottom_border: bool = False
+    box_border: bool = False
+    is_footer: bool = False
     runs: list[TextRun] = Field(default_factory=list)
 
 

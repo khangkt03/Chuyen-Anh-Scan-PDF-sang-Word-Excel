@@ -88,6 +88,8 @@ def _populate_paragraph(p, block: ParagraphBlock, font_name: str) -> None:
     pf.line_spacing = 1.15
     if block.indent_left_pt > 0:
         pf.left_indent = Pt(block.indent_left_pt)
+    if block.first_line_indent_pt > 0:
+        pf.first_line_indent = Pt(block.first_line_indent_pt)
     if block.bottom_border:
         p_pr = p._p.get_or_add_pPr()
         p_bdr = parse_xml(
@@ -194,6 +196,36 @@ def _set_cell_width_dxa(cell, width_dxa: int) -> None:
     _set_tc_width_dxa(cell._tc, width_dxa)
 
 
+def _render_boxed_paragraph(container, block: ParagraphBlock, font_name: str) -> None:
+    """Render a bordered callout/box paragraph as a snug 1x1 Word table (pdf2docx style)."""
+    tbl = container.add_table(rows=1, cols=1)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER if block.align == "center" else (
+        WD_TABLE_ALIGNMENT.RIGHT if block.align == "right" else WD_TABLE_ALIGNMENT.LEFT
+    )
+    tbl.autofit = True
+    tbl_pr = tbl._tbl.tblPr
+    tbl_pr.append(
+        parse_xml(
+            f'<w:tblBorders {nsdecls("w")}>'
+            '<w:top w:val="single" w:sz="6" w:space="0" w:color="0F172A"/>'
+            '<w:left w:val="single" w:sz="6" w:space="0" w:color="0F172A"/>'
+            '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="0F172A"/>'
+            '<w:right w:val="single" w:sz="6" w:space="0" w:color="0F172A"/>'
+            "</w:tblBorders>"
+        )
+    )
+    cell = tbl.cell(0, 0)
+    _set_cell_margins(cell, top=35, bottom=35, left=110, right=110)
+    p = cell.paragraphs[0]
+    inner = ParagraphBlock(
+        align=block.align,
+        space_before_pt=0.0,
+        space_after_pt=0.0,
+        runs=block.runs,
+    )
+    _populate_paragraph(p, inner, font_name)
+
+
 def _render_header_columns(container, block: HeaderColumnsBlock, usable_cm: float, font_name: str) -> None:
     table = container.add_table(rows=1, cols=2)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -212,9 +244,19 @@ def _render_header_columns(container, block: HeaderColumnsBlock, usable_cm: floa
         _set_cell_margins(cell, top=20, bottom=40, left=40, right=40)
         if not lines:
             continue
-        for i, line in enumerate(lines):
-            p = cell.paragraphs[0] if i == 0 else cell.add_paragraph()
-            _populate_paragraph(p, line, font_name)
+        first_p_used = False
+        for line in lines:
+            if line.box_border:
+                _render_boxed_paragraph(cell, line, font_name)
+                first_p_used = True
+            else:
+                p = cell.paragraphs[0] if not first_p_used else cell.add_paragraph()
+                first_p_used = True
+                _populate_paragraph(p, line, font_name)
+        if len(cell._tc) > 0 and cell._tc[-1].tag == qn("w:tbl"):
+            trail_p = cell.add_paragraph()
+            trail_p.paragraph_format.space_before = Pt(0)
+            trail_p.paragraph_format.space_after = Pt(0)
 
 
 def _render_table(doc: Document, block: TableBlock, usable_cm: float, font_name: str) -> None:
@@ -343,14 +385,18 @@ def _render_columns_block(container, block: ColumnsBlock, usable_cm: float, font
         cell = table.cell(0, col_idx)
         _set_cell_width_dxa(cell, widths_dxa[col_idx])
         cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
-        _set_cell_margins(cell, top=20, bottom=20, left=80, right=80)
+        _set_cell_margins(cell, top=20, bottom=20, left=180, right=180)
         first_p_used = False
-        inner_w = max(4.0, col_w_cm - 0.35)
+        inner_w = max(4.0, col_w_cm - 0.65)
         for sub in col_blocks:
             if isinstance(sub, ParagraphBlock):
-                p = cell.paragraphs[0] if not first_p_used else cell.add_paragraph()
-                first_p_used = True
-                _populate_paragraph(p, sub, font_name)
+                if sub.box_border:
+                    _render_boxed_paragraph(cell, sub, font_name)
+                    first_p_used = True
+                else:
+                    p = cell.paragraphs[0] if not first_p_used else cell.add_paragraph()
+                    first_p_used = True
+                    _populate_paragraph(p, sub, font_name)
             elif isinstance(sub, HeaderColumnsBlock):
                 _render_header_columns(cell, sub, inner_w, font_name)
                 first_p_used = True
@@ -422,8 +468,11 @@ def build_docx_bytes(ir: DocumentIR) -> bytes:
             elif isinstance(block, ColumnsBlock):
                 _render_columns_block(doc, block, usable_cm, ir.font_name)
             elif isinstance(block, ParagraphBlock):
-                p = doc.add_paragraph()
-                _populate_paragraph(p, block, ir.font_name)
+                if block.box_border:
+                    _render_boxed_paragraph(doc, block, ir.font_name)
+                else:
+                    p = doc.add_paragraph()
+                    _populate_paragraph(p, block, ir.font_name)
             elif isinstance(block, TableBlock):
                 _render_table(doc, block, usable_cm, ir.font_name)
                 spacer = doc.add_paragraph()

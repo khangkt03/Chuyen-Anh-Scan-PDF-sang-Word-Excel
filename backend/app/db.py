@@ -93,6 +93,9 @@ def init_db() -> None:
         _ensure_column(conn, "accounts", "has_paid", "has_paid INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "accounts", "last_free_reset_date", "last_free_reset_date TEXT")
         _ensure_column(conn, "guest_trials", "last_reset_date", "last_reset_date TEXT")
+        _ensure_column(conn, "orders", "payos_order_code", "payos_order_code INTEGER")
+        _ensure_column(conn, "orders", "checkout_url", "checkout_url TEXT")
+        _ensure_column(conn, "orders", "qr_code", "qr_code TEXT")
 
 
 def ensure_account(account_id: str | None) -> dict:
@@ -271,6 +274,20 @@ def get_order(order_code: str) -> dict | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (order_code,)).fetchone()
         return dict(row) if row else None
+
+
+def get_order_by_payos_code(payos_order_code: int) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM orders WHERE payos_order_code = ?", (payos_order_code,)).fetchone()
+        return dict(row) if row else None
+
+
+def set_order_payos_info(order_code: str, payos_order_code: int, checkout_url: str | None, qr_code: str | None) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE orders SET payos_order_code = ?, checkout_url = ?, qr_code = ? WHERE order_code = ?",
+            (payos_order_code, checkout_url, qr_code, order_code),
+        )
 
 
 def mark_order_paid(order_code: str, paid_amount: int | None = None) -> dict | None:

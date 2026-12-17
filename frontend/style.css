@@ -341,6 +341,25 @@ body {
   border-color: #FCA5A5 !important;
   color: #B91C1C !important;
 }
+.doc-p-boxed {
+  display: inline-block;
+  border: 1.5px solid #0F172A;
+  padding: 2px 10px;
+}
+.doc-p-footer {
+  margin-top: auto !important;
+  padding-top: 12pt;
+}
+.doc-columns-2 {
+  display: grid;
+  gap: 24px;
+  align-items: stretch;
+}
+.doc-col {
+  display: flex;
+  flex-direction: column;
+  padding: 0 8px;
+}
 
 .btn {
   border: 1px solid transparent;

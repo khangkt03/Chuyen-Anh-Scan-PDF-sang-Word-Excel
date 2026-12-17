@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -9,7 +11,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
-from urllib.request import urlopen
+from urllib.request import Request as UrlRequest, urlopen
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -197,6 +199,52 @@ def list_packages():
     }
 
 
+def _payos_sign(data: dict, checksum_key: str) -> str:
+    sorted_keys = sorted(data.keys())
+    raw = "&".join(f"{k}={'' if data[k] is None else data[k]}" for k in sorted_keys)
+    return hmac.new(checksum_key.encode("utf-8"), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _create_payos_payment_link(order: dict, base_url: str) -> dict | None:
+    cid = os.getenv("PAYOS_CLIENT_ID", "").strip()
+    api_key = os.getenv("PAYOS_API_KEY", "").strip()
+    checksum = os.getenv("PAYOS_CHECKSUM_KEY", "").strip()
+    if not (cid and api_key and checksum):
+        return None
+    payos_code = int(time.time() * 1000) % 900000000 + 100000000
+    amount = int(order["amount_vnd"])
+    desc = f"NAPXU {order['order_code']}"
+    ret_url = base_url.rstrip("/") + "/"
+    sign_payload = {
+        "amount": amount,
+        "cancelUrl": ret_url,
+        "description": desc,
+        "orderCode": payos_code,
+        "returnUrl": ret_url,
+    }
+    body = {**sign_payload, "signature": _payos_sign(sign_payload, checksum)}
+    req = UrlRequest(
+        "https://api-merchant.payos.vn/v2/payment-requests",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-client-id": cid,
+            "x-api-key": api_key,
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=10) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    if str(res.get("code")) != "00" or not isinstance(res.get("data"), dict):
+        raise RuntimeError(res.get("desc") or "PAYOS_CREATE_FAILED")
+    pdata = res["data"]
+    return {
+        "payos_order_code": payos_code,
+        "checkout_url": pdata.get("checkoutUrl"),
+        "qr_code": pdata.get("qrCode"),
+    }
+
+
 @app.post("/api/orders")
 def create_order(req: CreateOrderReq, request: Request, x_account_id: str | None = Header(default=None)):
     acc, _ = _resolve_actor(request, x_account_id)
@@ -206,9 +254,25 @@ def create_order(req: CreateOrderReq, request: Request, x_account_id: str | None
         order = db.create_order(acc["account_id"], req.package_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    qr_url = _vietqr_url(order["order_code"], order["amount_vnd"])
+    checkout_url = None
+    payos_code = None
+    try:
+        payos_info = _create_payos_payment_link(order, str(request.base_url))
+        if payos_info:
+            payos_code = payos_info["payos_order_code"]
+            checkout_url = payos_info["checkout_url"]
+            qr_code = payos_info["qr_code"]
+            db.set_order_payos_info(order["order_code"], payos_code, checkout_url, qr_code)
+            if qr_code:
+                qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=280x280&data={quote(qr_code)}"
+    except Exception as exc:
+        print(f"[PayOS] Fallback to VietQR.io ({type(exc).__name__}): {exc}")
     return {
         **order,
-        "qr_url": _vietqr_url(order["order_code"], order["amount_vnd"]),
+        "qr_url": qr_url,
+        "checkout_url": checkout_url,
+        "payos_order_code": payos_code,
         "transfer_memo": f"NAPXU {order['order_code']}",
     }
 
@@ -234,12 +298,46 @@ def demo_confirm_order(order_code: str):
 
 
 @app.post("/api/payment/webhook")
-async def payment_webhook(request: Request, x_webhook_secret: str | None = Header(default=None)):
-    expected_secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "").strip()
-    if expected_secret and x_webhook_secret != expected_secret:
-        raise HTTPException(status_code=401, detail="INVALID_WEBHOOK_SECRET")
-
+async def payment_webhook(
+    request: Request,
+    x_webhook_secret: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+):
     payload = await request.json()
+
+    # Branch 1: PayOS signed webhook ({ code, success, data: {...}, signature })
+    payos_checksum = os.getenv("PAYOS_CHECKSUM_KEY", "").strip()
+    if isinstance(payload.get("data"), dict) and payload.get("signature"):
+        if not payos_checksum:
+            raise HTTPException(status_code=401, detail="PAYOS_CHECKSUM_NOT_CONFIGURED")
+        expected_sig = _payos_sign(payload["data"], payos_checksum)
+        if not hmac.compare_digest(expected_sig, str(payload.get("signature", ""))):
+            raise HTTPException(status_code=401, detail="INVALID_PAYOS_SIGNATURE")
+        if str(payload.get("code", "")) != "00" and not payload.get("success"):
+            return {"ok": True, "ignored": True}
+        pdata = payload["data"]
+        order = None
+        if pdata.get("orderCode") is not None:
+            order = db.get_order_by_payos_code(int(pdata["orderCode"]))
+        if not order:
+            m = re.search(r"(OCR[A-Z0-9]{6})", str(pdata.get("description", "")).upper())
+            if m:
+                order = db.get_order(m.group(1))
+        if not order:
+            raise HTTPException(status_code=404, detail="ORDER_NOT_FOUND")
+        paid_amt = int(pdata["amount"]) if pdata.get("amount") is not None else None
+        updated = db.mark_order_paid(order["order_code"], paid_amount=paid_amt)
+        return {"ok": True, "order": updated}
+
+    # Branch 2: SePay / generic VietQR webhook
+    expected_secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "").strip()
+    if expected_secret:
+        auth_token = ""
+        if authorization and authorization.lower().startswith("apikey "):
+            auth_token = authorization.split(" ", 1)[1].strip()
+        if x_webhook_secret != expected_secret and auth_token != expected_secret:
+            raise HTTPException(status_code=401, detail="INVALID_WEBHOOK_SECRET")
+
     text_blob = " ".join(
         str(payload.get(k, ""))
         for k in ("content", "description", "orderCode", "order_code", "addInfo", "memo")

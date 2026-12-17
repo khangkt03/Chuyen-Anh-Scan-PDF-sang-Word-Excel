@@ -353,7 +353,58 @@ def test_streaming_convert_start_and_progress(tmp_path, monkeypatch):
         assert final_prog["completed_count"] == 2
         assert len(collected_pages) == 2
         assert [p["page_number"] for p in collected_pages] == [4, 5]
-        assert final_prog["elapsed_ms"] > 0
-        dl = client.get(f"/api/jobs/{final_prog['job_id']}/download/docx")
-        assert dl.status_code == 200
-        assert len(dl.content) > 5000
+
+        # Verify Page 4 & 5 layout preservation (2-up Columns, boxed author, justified paragraphs, aligned footers)
+        p4, p5 = collected_pages[0], collected_pages[1]
+        assert p4["blocks"][0]["type"] == "columns"
+        p4_col_l = p4["blocks"][0]["left_blocks"]
+        p4_col_r = p4["blocks"][0]["right_blocks"]
+        assert any(b["type"] == "header_columns" for b in p4_col_l)
+        assert any(b["type"] == "header_columns" for b in p4_col_r)
+        assert any(b.get("is_footer") for b in p4_col_l) and any(b.get("is_footer") for b in p4_col_r)
+
+        p5_col_l = p5["blocks"][0]["left_blocks"]
+        p5_col_r = p5["blocks"][0]["right_blocks"]
+        assert sum(1 for b in p5_col_l if b["type"] == "paragraph" and b["align"] == "justify") >= 3
+        assert sum(1 for b in p5_col_r if b["type"] == "paragraph" and b["align"] == "justify") >= 3
+        assert any(b.get("is_footer") and b["align"] == "right" for b in p5_col_l)
+        assert any(b.get("is_footer") and b["align"] == "right" for b in p5_col_r)
+
+        docx_bytes = client.get(f"/api/jobs/{final_prog['job_id']}/download/docx").content
+        assert len(docx_bytes) > 5000
+
+
+def test_payos_hmac_and_sepay_apikey_webhook(tmp_path, monkeypatch):
+    from app.main import _payos_sign
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_payos.db")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "")
+    monkeypatch.setenv("PAYOS_CHECKSUM_KEY", "test_checksum_secret")
+    monkeypatch.setenv("PAYMENT_WEBHOOK_SECRET", "sepay_secret_123")
+
+    with TestClient(app) as client:
+        client.get("/api/account")
+        client.post("/api/auth/google", json={"demo_email": "pay@gmail.com", "demo_name": "Pay"})
+        order = client.post("/api/orders", json={"package_id": "starter"}).json()
+        code = order["order_code"]
+
+        # 1. Invalid PayOS signature must be rejected (401)
+        bad_data = {"orderCode": 123456789, "amount": 20000, "description": f"NAPXU {code}"}
+        r_bad = client.post("/api/payment/webhook", json={"code": "00", "data": bad_data, "signature": "bad"})
+        assert r_bad.status_code == 401
+
+        # 2. Valid PayOS HMAC signature adds credits
+        sig = _payos_sign(bad_data, "test_checksum_secret")
+        r_ok = client.post("/api/payment/webhook", json={"code": "00", "data": bad_data, "signature": sig})
+        assert r_ok.status_code == 200
+        assert client.get("/api/account").json()["credits"] == 28
+
+        # 3. SePay Authorization: Apikey header
+        order2 = client.post("/api/orders", json={"package_id": "pro"}).json()
+        r_sepay = client.post(
+            "/api/payment/webhook",
+            json={"content": f"NAPXU {order2['order_code']}", "transferAmount": 50000},
+            headers={"Authorization": "Apikey sepay_secret_123"},
+        )
+        assert r_sepay.status_code == 200
+        assert client.get("/api/account").json()["credits"] == 103

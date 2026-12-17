@@ -12,7 +12,7 @@ const state = {
   pdfPageIdx: 0,
   targetFormat: "docx",
   fontName: localStorage.getItem("fk_font_name") || "Times New Roman",
-  fontSize: localStorage.getItem("fk_font_size") || "13",
+  fontSize: localStorage.getItem("fk_font_size") || "auto",
   progressTimer: null,
   convertStartMs: 0,
   activeTaskId: null,
@@ -228,13 +228,17 @@ function renderRuns(runs) {
 }
 
 function applyParagraphStyles(p, block, defaultAlign = "left") {
-  p.className = "doc-p" + (block.bottom_border ? " doc-p-ruled" : "");
+  let cls = "doc-p";
+  if (block.bottom_border) cls += " doc-p-ruled";
+  if (block.is_footer) cls += " doc-p-footer";
+  p.className = cls;
   p.style.textAlign = block.align || defaultAlign;
   if (block.space_before_pt > 0) p.style.marginTop = `${block.space_before_pt}pt`;
   if (block.space_after_pt !== undefined && block.space_after_pt !== null) {
     p.style.marginBottom = `${block.space_after_pt}pt`;
   }
   if (block.indent_left_pt > 0) p.style.paddingLeft = `${block.indent_left_pt}pt`;
+  if (block.first_line_indent_pt > 0) p.style.textIndent = `${block.first_line_indent_pt}pt`;
 }
 
 function computeTableColCount(b) {
@@ -368,14 +372,14 @@ function renderBlockInto(parentEl, b, excelContainer, stateCounter) {
     (b.left_lines || []).forEach((l) => {
       const p = document.createElement("p");
       applyParagraphStyles(p, l, "center");
-      p.innerHTML = renderRuns(l.runs);
+      p.innerHTML = l.box_border ? `<span class="doc-p-boxed">${renderRuns(l.runs)}</span>` : renderRuns(l.runs);
       left.appendChild(p);
     });
     const right = document.createElement("div");
     (b.right_lines || []).forEach((l) => {
       const p = document.createElement("p");
       applyParagraphStyles(p, l, "center");
-      p.innerHTML = renderRuns(l.runs);
+      p.innerHTML = l.box_border ? `<span class="doc-p-boxed">${renderRuns(l.runs)}</span>` : renderRuns(l.runs);
       right.appendChild(p);
     });
     div.append(left, right);
@@ -396,7 +400,8 @@ function renderBlockInto(parentEl, b, excelContainer, stateCounter) {
   } else if (b.type === "paragraph") {
     const p = document.createElement("p");
     applyParagraphStyles(p, b, "left");
-    p.innerHTML = renderRuns(b.runs) || "&nbsp;";
+    const html = renderRuns(b.runs) || "&nbsp;";
+    p.innerHTML = b.box_border ? `<span class="doc-p-boxed">${html}</span>` : html;
     parentEl.appendChild(p);
   } else if (b.type === "image" && b.data_url) {
     const wrap = document.createElement("div");
@@ -1096,15 +1101,21 @@ if (el("btnPauseResume")) {
 syncFormatUI();
 function buildDownloadUrl(jobId, fmt) {
   const f = encodeURIComponent(state.fontName || "Times New Roman");
-  const s = encodeURIComponent(state.fontSize || "13");
-  return `/api/jobs/${jobId}/download/${fmt}?font=${f}&size=${s}`;
+  if (state.fontSize && state.fontSize !== "auto") {
+    return `/api/jobs/${jobId}/download/${fmt}?font=${f}&size=${encodeURIComponent(state.fontSize)}`;
+  }
+  return `/api/jobs/${jobId}/download/${fmt}?font=${f}`;
 }
 
 function applyPreviewFont() {
   const wp = el("wordPreview");
   if (!wp) return;
   wp.style.setProperty("--preview-font", `"${state.fontName}", "Times New Roman", serif`);
-  wp.style.setProperty("--preview-size", `${state.fontSize}pt`);
+  if (state.fontSize && state.fontSize !== "auto") {
+    wp.style.setProperty("--preview-size", `${state.fontSize}pt`);
+  } else {
+    wp.style.removeProperty("--preview-size");
+  }
 }
 
 el("btnDownloadDocx").onclick = () => {

@@ -28,7 +28,7 @@ Hãy phân tích hình ảnh trang tài liệu này và trả về JSON theo đ�
 Quy tắc bắt buộc:
 1. Giữ nguyên 100% dấu tiếng Việt UTF-8, dấu chấm điền khuyết (.....), số hiệu, ngày tháng.
 2. Nếu đầu trang có bố cục 2 cột không viền (ví dụ: bên trái là TÊN CÔNG TY / Số hiệu, bên phải là CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM / Độc lập - Tự do - Hạnh phúc / ngày tháng), dùng block `type: "header_columns"` với `left_lines` và `right_lines` (căn `center`).
-3. Tiêu đề chính, phụ đề nghiêng, dòng "Kính gửi: ...", các mục 1., 2., đoạn văn: dùng block `type: "paragraph"` với `align` (`left` | `center` | `right` | `justify`) và mảng `runs` phân tách rõ phần `bold`, `italic`, `underline`, `size_pt` (tiêu đề ~13-14pt, nội dung ~12.5pt).
+3. Tiêu đề chính, phụ đề nghiêng, dòng "Kính gửi: ...", các mục 1., 2., đoạn văn: dùng block `type: "paragraph"` với `align` (`left` | `center` | `right` | `justify`), `first_line_indent_pt` (thụt đầu dòng ~18pt nếu đoạn văn có thụt đầu dòng), `box_border: true` (nếu đoạn/tên được đóng khung hộp 4 cạnh), `is_footer: true` (nếu là số trang/chú thích chân trang ở cuối trang), và mảng `runs` phân tách rõ `bold`, `italic`, `underline`, `size_pt`.
 4. Với MỌI bảng biểu: dùng block `type: "table"`, `bordered: true`, xác định chính xác tỷ lệ cột `col_widths_pct` (tổng ~100), và đặt đúng `rowspan` / `colspan` cho các ô gộp (ví dụ ô "STT" gộp 2 dòng -> `rowspan: 2`, ô "Đánh giá" gộp 5 cột -> `colspan: 5`, ô "Tổng cộng" gộp 4 cột -> `colspan: 4`). Lưu ý: hàng bên dưới chỉ liệt kê các ô KHÔNG bị ô phía trên gộp đè lên.
 5. Nếu ô bảng trống (như hàng trống để điền), giữ nguyên chuỗi rỗng `""` để không mất dòng.
 """
@@ -462,6 +462,7 @@ def _sanitize_blocks(blocks: list) -> None:
             blk.space_before_pt = max(0.0, min(60.0, float(blk.space_before_pt or 0.0)))
             blk.space_after_pt = max(0.0, min(60.0, float(blk.space_after_pt or 0.0)))
             blk.indent_left_pt = max(0.0, min(72.0, float(blk.indent_left_pt or 0.0)))
+            blk.first_line_indent_pt = max(0.0, min(72.0, float(blk.first_line_indent_pt or 0.0)))
         elif isinstance(blk, HeaderColumnsBlock):
             _sanitize_blocks(blk.left_lines)
             _sanitize_blocks(blk.right_lines)

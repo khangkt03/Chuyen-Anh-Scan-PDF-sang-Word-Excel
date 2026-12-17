@@ -1048,8 +1048,9 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 for ln in left_hdr + right_hdr:
                     header_used.add(id(ln))
 
-        # Step 3b: Detect horizontal divider rules (outside detected tables) for header/footer borders
+        # Step 3b: Detect horizontal divider rules & closed rectangular text boxes (outside detected tables)
         h_rules_y: list[float] = []
+        box_rects: list[tuple[int, int, int, int]] = []
         _, bin_inv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, int(work_w * 0.16)), 1))
         h_mask = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kern)
@@ -1065,20 +1066,40 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 if not in_tbl:
                     h_rules_y.append(rcy)
 
+        contours, _ = cv2.findContours(bin_inv, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            if bw >= max(50, int(work_w * 0.08)) and bw <= int(work_w * 0.75) and int(med_h * 0.9) <= bh <= int(med_h * 4.2):
+                in_tbl = any(
+                    tb_x0 - 6 <= bx and bx + bw <= tb_x1 + 6 and tb_y0 - 6 <= by and by + bh <= tb_y1 + 6
+                    for tb_x0, tb_y0, tb_x1, tb_y1 in (t.bbox for t in detected_tables)
+                )
+                if in_tbl:
+                    continue
+                # Verify all 4 edges have dark border pixels (true closed box, not underline)
+                top_d = np.mean(bin_inv[by : min(work_h, by + 3), bx : bx + bw] > 0)
+                bot_d = np.mean(bin_inv[max(0, by + bh - 3) : by + bh, bx : bx + bw] > 0)
+                lft_d = np.mean(bin_inv[by : by + bh, bx : min(work_w, bx + 3)] > 0)
+                rgt_d = np.mean(bin_inv[by : by + bh, max(0, bx + bw - 3) : bx + bw] > 0)
+                if top_d > 0.55 and bot_d > 0.55 and lft_d > 0.55 and rgt_d > 0.55:
+                    box_rects.append((bx, by, bx + bw, by + bh))
+
+        def _in_box(lx0: int, ly0: int, lx1: int, ly1: int) -> bool:
+            cx, cy = (lx0 + lx1) / 2.0, (ly0 + ly1) / 2.0
+            return any(bx0 <= cx <= bx1 and by0 <= cy <= by1 for bx0, by0, bx1, by1 in box_rects)
+
         # Step 4: Detect contiguous 2-column borderless blocks in body (e.g. Author | Chapter lists)
         body_lines = [ln for ln in lines if id(ln) not in header_used]
-        body_2col_candidates: list[tuple[float, list[tuple[str, str]]]] = []
-        # Check bands in body that were split into 2 segments or have wide internal gap
         body_bands = [b for b in bands if float(np.mean([(x[1] + x[3]) / 2.0 for x in b])) >= 0.25 * work_h]
         two_col_band_y: set[int] = set()
-        two_col_rows: list[tuple[float, str, str, float]] = []
+        two_col_rows: list[tuple[float, str, str, float, bool]] = []
         for band in body_bands:
             band.sort(key=lambda b: b[0])
             if len(band) < 2:
                 continue
             splits_b: list[list[tuple[int, int, int, int]]] = [[band[0]]]
             for b in band[1:]:
-                if b[0] - splits_b[-1][-1][2] > 0.08 * work_w:
+                if b[0] - splits_b[-1][-1][2] > 0.055 * work_w:
                     splits_b.append([b])
                 else:
                     splits_b[-1].append(b)
@@ -1088,8 +1109,10 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 r_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in r_seg))
                 if l_txt and r_txt:
                     by0 = min(b[1] for b in band)
-                    mid = (l_seg[-1][2] + r_seg[0][0]) / 2.0
-                    two_col_rows.append((float(by0), l_txt, r_txt, mid))
+                    lx0_s, ly0_s = min(b[0] for b in l_seg), min(b[1] for b in l_seg)
+                    lx1_s, ly1_s = max(b[2] for b in l_seg), max(b[3] for b in l_seg)
+                    mid = (lx1_s + r_seg[0][0]) / 2.0
+                    two_col_rows.append((float(by0), l_txt, r_txt, mid, _in_box(lx0_s, ly0_s, lx1_s, ly1_s)))
                     two_col_band_y.add(by0)
 
         if len(two_col_rows) >= 2:
@@ -1100,7 +1123,7 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 HeaderColumnsBlock(
                     left_width_pct=left_pct_b,
                     left_lines=[
-                        ParagraphBlock(align="left", space_after_pt=4.0, runs=[TextRun(text=r[1], bold=False, size_pt=12.0)])
+                        ParagraphBlock(align="left", space_after_pt=4.0, box_border=r[4], runs=[TextRun(text=r[1], bold=False, size_pt=12.0)])
                         for r in two_col_rows
                     ],
                     right_lines=[
@@ -1116,18 +1139,28 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
         table_ys = [float(pos) for pos, blk in positioned_blocks if isinstance(blk, TableBlock)]
 
         prev_ln: _TextLine | None = None
+        prev_first_x0: float = 0.0
         prev_p_entry: tuple[float, ParagraphBlock] | None = None
         for ln in body_lines:
             p_block = _make_paragraph(ln, body_bold_med, left_margin, work_w, gray)
-            # Attach bottom_border if a horizontal rule sits just below this line
-            if any(0 <= (ry - ln.y1) <= 1.6 * med_h for ry in h_rules_y):
+            if _in_box(ln.x0, ln.y0, ln.x1, ln.y1):
+                p_block.box_border = True
+            elif any(0 <= (ry - ln.y1) <= 1.6 * med_h for ry in h_rules_y):
                 p_block.bottom_border = True
-            # Footer page number / short footer detection
-            is_footer_line = ln.y_center > 0.86 * work_h and len(ln.text.strip()) <= 24
+
+            is_footer_line = ln.y_center > 0.85 * work_h and len(ln.text.strip()) <= 24
             if is_footer_line:
-                p_block.space_before_pt = 16.0
+                p_block.is_footer = True
+                p_block.space_before_pt = 18.0
+                if ln.x0 < 0.25 * work_w and ln.x1 < 0.45 * work_w:
+                    p_block.align = "left"
+                elif ln.x1 > 0.72 * work_w:
+                    p_block.align = "right"
+                else:
+                    p_block.align = "center"
+
             can_merge = False
-            if prev_ln is not None and prev_p_entry is not None and not is_footer_line and not p_block.bottom_border:
+            if prev_ln is not None and prev_p_entry is not None and not is_footer_line and not p_block.bottom_border and not p_block.box_border:
                 prev_p = prev_p_entry[1]
                 has_table_between = any(prev_ln.y0 < ty < ln.y0 for ty in table_ys)
                 prev_txt = "".join(r.text for r in prev_p.runs).rstrip()
@@ -1139,13 +1172,18 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                     and prev_p.runs[0].bold == p_block.runs[0].bold
                     and prev_p.runs[0].italic == p_block.runs[0].italic
                 )
+                prev_is_indented_start = left_margin + 0.018 * work_w <= prev_first_x0 <= left_margin + 0.16 * work_w
+                prev_near_left = prev_first_x0 <= left_margin + 0.04 * work_w or prev_is_indented_start
                 can_merge = (
                     not has_table_between
-                    and prev_p.align == "left"
+                    and not prev_p.box_border
+                    and not prev_p.is_footer
+                    and prev_near_left
+                    and not _is_all_caps(prev_txt)
                     and p_block.align == "left"
                     and same_style
                     and text_span >= 0.45 * work_w
-                    and prev_ln.x1 >= right_edge - 0.14 * text_span
+                    and prev_ln.x1 >= right_edge - 0.16 * text_span
                     and 0.0 <= dy <= 1.25 * med_h
                     and ln.x0 <= left_margin + 0.04 * work_w
                     and "..." not in prev_txt
@@ -1156,11 +1194,20 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
             if can_merge and prev_p_entry is not None:
                 cur_txt = "".join(r.text for r in p_block.runs).lstrip()
                 prev_p_entry[1].runs[0].text = prev_p_entry[1].runs[0].text.rstrip() + " " + cur_txt
+                prev_p_entry[1].align = "justify"
+                if prev_first_x0 >= left_margin + 0.018 * work_w:
+                    prev_p_entry[1].first_line_indent_pt = 18.0
                 prev_ln = ln
                 continue
 
+            if prev_ln is not None and not is_footer_line:
+                dy_gap = float(ln.y0 - prev_ln.y1)
+                if dy_gap > 1.3 * med_h:
+                    p_block.space_before_pt = round(min(48.0, (dy_gap / max(1.0, med_h)) * 7.5), 1)
+
             positioned_blocks.append((float(ln.y0), p_block))
             prev_ln = ln
+            prev_first_x0 = float(ln.x0)
             prev_p_entry = (float(ln.y0), p_block)
 
     positioned_blocks.sort(key=lambda item: item[0])
