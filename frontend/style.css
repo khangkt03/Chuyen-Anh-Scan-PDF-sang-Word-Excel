@@ -873,9 +873,14 @@ body {
 .section-head h2 { margin: 0 0 6px; font-size: 22px; }
 .section-head p { margin: 0; color: var(--muted); font-size: 14px; }
 
-.feature-grid, .pricing-grid {
+.feature-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.pricing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 16px;
 }
 .feature-card, .pricing-card {
@@ -1077,6 +1082,60 @@ body {
 }
 .btn-copy-mini:hover { background: var(--emerald-soft); border-color: var(--emerald); color: var(--emerald); }
 .qr-payos-link { font-size: 12.5px; padding: 8px 12px; justify-content: center; text-decoration: none; }
+
+.qr-success-box {
+  text-align: center;
+  background: #F0FDF4;
+  border: 1px solid #BBF7D0;
+  border-radius: 14px;
+  padding: 28px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.qr-success-icon {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: var(--emerald);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 8px 20px rgba(15, 118, 110, 0.24);
+}
+.qr-success-title {
+  margin: 4px 0 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: #065F46;
+}
+.qr-success-msg {
+  margin: 0;
+  font-size: 14px;
+  color: #047857;
+  font-weight: 500;
+}
+.qr-success-balance {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: #fff;
+  border: 1px solid #A7F3D0;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.qr-success-balance strong {
+  color: var(--emerald);
+  font-size: 15px;
+}
+.qr-success-btn {
+  margin-top: 6px;
+  padding: 11px 22px;
+  font-size: 14px;
+}
 
 @media (max-width: 960px) {
   .nav-links { display: none; }

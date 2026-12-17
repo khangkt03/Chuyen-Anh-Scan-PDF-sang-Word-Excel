@@ -967,11 +967,31 @@ async function openTopupModal(preselectId = null, triggerEl = null) {
   sel.onchange = () => selectPackage(sel.value, null, data.allow_demo_payment);
 }
 
+function showPaymentSuccess(d) {
+  clearInterval(state.pollTimer);
+  syncCreditsUI(d.account_credits);
+  el("qrBox").classList.add("hidden");
+  const successBox = el("qrSuccessBox");
+  if (successBox) {
+    el("qrSuccessMsg").textContent = `Đã cộng +${d.credits_to_add} lượt chuyển đổi vào tài khoản của bạn.`;
+    el("qrSuccessBalance").textContent = `${d.account_credits} lượt`;
+    successBox.classList.remove("hidden");
+  }
+  const doneBtn = el("btnPaymentDone");
+  if (doneBtn) {
+    doneBtn.onclick = () => closeModal("modalTopup");
+  }
+  showToast(`Thanh toán thành công! +${d.credits_to_add} lượt chuyển đổi.`, "success");
+}
+
 async function selectPackage(packageId, cardEl, allowDemo) {
   if (cardEl) {
     document.querySelectorAll(".pkg-card").forEach((c) => c.classList.remove("active"));
     cardEl.classList.add("active");
   }
+  const successBox = el("qrSuccessBox");
+  if (successBox) successBox.classList.add("hidden");
+
   const res = await fetch("/api/orders", {
     method: "POST",
     headers: headers({ "Content-Type": "application/json" }),
@@ -1014,11 +1034,7 @@ async function selectPackage(packageId, cardEl, allowDemo) {
       const r = await fetch(`/api/orders/${order.order_code}/demo-confirm`, { method: "POST" });
       const d = await r.json();
       if (d.status === "PAID") {
-        el("qrStatus").className = "qr-status paid";
-        el("qrStatus").textContent = `Đã thanh toán! +${d.credits_to_add} lượt.`;
-        syncCreditsUI(d.account_credits);
-        showToast(`Thanh toán thành công! +${d.credits_to_add} lượt chuyển đổi.`, "success");
-        clearInterval(state.pollTimer);
+        showPaymentSuccess(d);
       }
     };
   }
@@ -1029,11 +1045,7 @@ async function selectPackage(packageId, cardEl, allowDemo) {
     const r = await fetch(`/api/orders/${state.activeOrderCode}`);
     const d = await r.json();
     if (d.status === "PAID") {
-      el("qrStatus").className = "qr-status paid";
-      el("qrStatus").textContent = `Đã nhận tiền! +${d.credits_to_add} lượt.`;
-      syncCreditsUI(d.account_credits);
-      showToast(`Đã nhận tiền! +${d.credits_to_add} lượt chuyển đổi.`, "success");
-      clearInterval(state.pollTimer);
+      showPaymentSuccess(d);
     }
   }, 2500);
 }

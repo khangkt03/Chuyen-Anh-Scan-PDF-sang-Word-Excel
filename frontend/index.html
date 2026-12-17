@@ -293,6 +293,23 @@
           </button>
         </div>
       </div>
+
+      <div id="qrSuccessBox" class="qr-success-box hidden" aria-live="polite">
+        <div class="qr-success-icon" aria-hidden="true">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+        </div>
+        <h3 class="qr-success-title">Thanh toán thành công!</h3>
+        <p id="qrSuccessMsg" class="qr-success-msg"></p>
+        <div class="qr-success-balance">
+          <span>Số dư lượt hiện tại</span>
+          <strong id="qrSuccessBalance">0 lượt</strong>
+        </div>
+        <button id="btnPaymentDone" class="btn btn-primary qr-success-btn" type="button">
+          Bắt đầu chuyển đổi ngay
+        </button>
+      </div>
     </div>
   </div>
 
