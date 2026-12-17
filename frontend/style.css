@@ -90,8 +90,28 @@ body {
   display: grid;
   place-items: center;
 }
-.brand-name { font-weight: 700; font-size: 16px; }
-.brand-sub { font-size: 11.5px; color: var(--muted); }
+.brand-name { font-weight: 800; font-size: 16.5px; letter-spacing: -0.01em; }
+.brand-sub { font-size: 12px; font-weight: 600; color: var(--emerald); }
+
+.hero-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 10px 22px;
+  border-radius: 999px;
+  background: var(--emerald-soft);
+  border: 2px solid var(--emerald);
+  color: var(--emerald-hover);
+  font-size: clamp(18px, 2.2vw, 24px);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  box-shadow: 0 4px 14px rgba(15, 118, 110, 0.12);
+}
+.hero-author strong {
+  font-weight: 800;
+  color: var(--ink);
+}
 
 .nav-links { display: flex; gap: 14px; }
 .nav-links a {
