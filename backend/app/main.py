@@ -324,7 +324,8 @@ async def payment_webhook(
             if m:
                 order = db.get_order(m.group(1))
         if not order:
-            raise HTTPException(status_code=404, detail="ORDER_NOT_FOUND")
+            # PayOS sends a signed verification ping (e.g. orderCode=123) when saving Webhook URL
+            return {"ok": True, "ignored": True, "reason": "order_not_found"}
         paid_amt = int(pdata["amount"]) if pdata.get("amount") is not None else None
         updated = db.mark_order_paid(order["order_code"], paid_amount=paid_amt)
         return {"ok": True, "order": updated}
