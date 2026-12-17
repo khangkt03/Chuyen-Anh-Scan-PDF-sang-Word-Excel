@@ -987,6 +987,26 @@ async function selectPackage(packageId, cardEl, allowDemo) {
   el("qrStatus").className = "qr-status";
   el("qrStatus").textContent = "Đang chờ thanh toán...";
 
+  const copyBtn = el("btnCopyMemo");
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(order.transfer_memo || "");
+        showToast(`Đã sao chép nội dung CK: ${order.transfer_memo}`, "success");
+      } catch (_) {}
+    };
+  }
+
+  const payosLink = el("btnPayosLink");
+  if (payosLink) {
+    if (order.checkout_url) {
+      payosLink.href = order.checkout_url;
+      payosLink.classList.remove("hidden");
+    } else {
+      payosLink.classList.add("hidden");
+    }
+  }
+
   const demoBtn = el("btnDemoConfirm");
   if (allowDemo) {
     demoBtn.classList.remove("hidden");
@@ -997,6 +1017,7 @@ async function selectPackage(packageId, cardEl, allowDemo) {
         el("qrStatus").className = "qr-status paid";
         el("qrStatus").textContent = `Đã thanh toán! +${d.credits_to_add} lượt.`;
         syncCreditsUI(d.account_credits);
+        showToast(`Thanh toán thành công! +${d.credits_to_add} lượt chuyển đổi.`, "success");
         clearInterval(state.pollTimer);
       }
     };
@@ -1011,6 +1032,7 @@ async function selectPackage(packageId, cardEl, allowDemo) {
       el("qrStatus").className = "qr-status paid";
       el("qrStatus").textContent = `Đã nhận tiền! +${d.credits_to_add} lượt.`;
       syncCreditsUI(d.account_credits);
+      showToast(`Đã nhận tiền! +${d.credits_to_add} lượt chuyển đổi.`, "success");
       clearInterval(state.pollTimer);
     }
   }, 2500);

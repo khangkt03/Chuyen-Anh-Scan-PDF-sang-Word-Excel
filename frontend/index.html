@@ -256,22 +256,38 @@
 
   <!-- VietQR Topup Modal -->
   <div id="modalTopup" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTopupTitle" hidden>
-    <div class="modal-card modal-wide">
+    <div class="modal-card modal-topup">
       <div class="modal-head">
         <h2 id="modalTopupTitle">Nạp Xu chuyển đổi bằng VietQR</h2>
         <button class="btn-close" data-close="modalTopup" type="button" aria-label="Đóng hộp thoại">✕</button>
       </div>
       <div id="packageGrid" class="hidden" aria-hidden="true"></div>
       <label class="field-label" for="packageSelect">Chọn gói nạp Xu</label>
-      <select id="packageSelect" class="format-select" style="width: 100%; margin-bottom: 14px;"></select>
+      <select id="packageSelect" class="format-select" style="width: 100%; margin-bottom: 16px;"></select>
 
       <div id="qrBox" class="qr-box hidden">
-        <img id="qrImage" class="qr-img" alt="Mã VietQR thanh toán" />
+        <div class="qr-frame">
+          <img id="qrImage" class="qr-img" alt="Mã VietQR thanh toán" />
+        </div>
         <div class="qr-info">
-          <div class="qr-status" id="qrStatus" aria-live="polite">Đang chờ quét mã thanh toán...</div>
-          <p><strong>Số tiền:</strong> <span id="qrAmount"></span></p>
-          <p><strong>Nội dung CK:</strong> <code id="qrMemo"></code></p>
+          <div class="qr-status" id="qrStatus" aria-live="polite">Đang chờ thanh toán...</div>
+          <div class="qr-details">
+            <div class="qr-detail-row">
+              <span class="qr-detail-label">Số tiền</span>
+              <span id="qrAmount" class="qr-amount-val"></span>
+            </div>
+            <div class="qr-detail-row">
+              <span class="qr-detail-label">Nội dung CK</span>
+              <span class="qr-memo-wrap">
+                <code id="qrMemo" class="qr-memo-code"></code>
+                <button id="btnCopyMemo" class="btn-copy-mini" type="button" title="Sao chép nội dung chuyển khoản">Sao chép</button>
+              </span>
+            </div>
+          </div>
           <p class="modal-note">Mở app ngân hàng bất kỳ quét mã QR, số tiền &amp; nội dung sẽ tự điền. Hệ thống tự cộng lượt ngay khi tiền vào.</p>
+          <a id="btnPayosLink" class="btn btn-outline qr-payos-link hidden" target="_blank" rel="noopener noreferrer">
+            Mở cổng thanh toán PayOS ↗
+          </a>
           <button id="btnDemoConfirm" class="btn btn-amber hidden" type="button">
             Xác nhận thanh toán thử (Demo)
           </button>
