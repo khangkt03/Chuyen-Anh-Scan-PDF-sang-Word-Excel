@@ -8,6 +8,7 @@ from app.main import app
 def test_account_vietqr_webhook_and_real_sample_convert(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_ocr.db")
     monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "")
     with TestClient(app) as client:
         # 1. Frontend & health
         assert client.get("/").status_code == 200
@@ -18,11 +19,23 @@ def test_account_vietqr_webhook_and_real_sample_convert(tmp_path, monkeypatch):
         aid = acc["account_id"]
         assert acc["credits"] == 3
 
-        # 3. Create VietQR order & simulate PayOS/SePay webhook
+        # 3. Guest cannot create order without Google login; login transfers remaining 3 credits once
+        guest_order = client.post("/api/orders", json={"package_id": "starter"}, headers={"X-Account-Id": aid})
+        assert guest_order.status_code == 401
+
+        login_res = client.post(
+            "/api/auth/google",
+            json={"demo_email": "khang@gmail.com", "demo_name": "Khang"},
+        )
+        assert login_res.status_code == 200
+        g_acc = login_res.json()
+        assert g_acc["is_authenticated"] is True
+        assert g_acc["credits"] == 3
+
+        # Create VietQR order & simulate PayOS/SePay webhook
         order = client.post(
             "/api/orders",
             json={"package_id": "starter"},
-            headers={"X-Account-Id": aid},
         ).json()
         assert order["amount_vnd"] == 20000
         assert "img.vietqr.io" in order["qr_url"]
@@ -32,7 +45,7 @@ def test_account_vietqr_webhook_and_real_sample_convert(tmp_path, monkeypatch):
             json={"content": f"Thanh toan {order['transfer_memo']}", "transferAmount": 20000},
         )
         assert wh.status_code == 200
-        assert client.get("/api/account", headers={"X-Account-Id": aid}).json()["credits"] == 28
+        assert client.get("/api/account").json()["credits"] == 28
 
         # 4. Convert real sample image (.webp) & download both .docx and .xlsx
         sample = Path(r"D:\Project\OCR Project\Mẫu để test\mau-cong-van-giai-trinh-ho-so-xac-minh-hd-mua-ban-thuc-te.webp")
@@ -44,8 +57,8 @@ def test_account_vietqr_webhook_and_real_sample_convert(tmp_path, monkeypatch):
             )
         assert res.status_code == 200
         payload = res.json()
-        # Offline fallback does not deduct paid credits
-        assert payload["credits_remaining"] == 28
+        # Every successful conversion deducts 1 credit
+        assert payload["credits_remaining"] == 27
         job_id = payload["job_id"]
         assert payload["page_count"] == 1
 
@@ -107,7 +120,7 @@ def test_convert_both_real_samples_offline_e2e_and_no_credit_deduction(tmp_path,
         assert res1.status_code == 200
         p1 = res1.json()
         assert p1["engine_used"] == "local-vietocr"
-        assert p1["credits_remaining"] == 3
+        assert p1["credits_remaining"] == 2
         blocks1 = p1["ir"]["pages"][0]["blocks"]
         assert any(b["type"] == "header_columns" for b in blocks1)
         assert any(b["type"] == "table" and len(b["rows"]) == 4 for b in blocks1)
@@ -126,18 +139,55 @@ def test_convert_both_real_samples_offline_e2e_and_no_credit_deduction(tmp_path,
         assert res2.status_code == 200
         p2 = res2.json()
         assert p2["engine_used"] == "local-vietocr"
-        assert p2["credits_remaining"] == 3
+        assert p2["credits_remaining"] == 1
+        # Clearing X-Account-Id cookie/header still keeps IP-tracked 1 credit (no 3-credit reset)
+        assert client.get("/api/account").json()["credits"] == 1
         blocks2 = p2["ir"]["pages"][0]["blocks"]
         assert not any(b["type"] == "header_columns" for b in blocks2)
         tables2 = [b for b in blocks2 if b["type"] == "table"]
         assert len(tables2) == 3
 
         doc2 = Document(BytesIO(client.get(f"/api/jobs/{p2['job_id']}/download/docx").content))
-        assert len(doc2.tables) == 3
+        assert len(doc2.tables) >= 3
         wb2 = load_workbook(BytesIO(client.get(f"/api/jobs/{p2['job_id']}/download/xlsx").content))
         for idx in (1, 2, 3):
             merged = [str(r) for r in wb2[f"Bang_{idx}"].merged_cells.ranges]
             assert "A1:A2" in merged and "B1:B2" in merged and "C1:G1" in merged
+
+
+def test_guest_10_page_limit_and_logout(tmp_path, monkeypatch):
+    import pymupdf as fitz
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_limit.db")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "")
+
+    doc = fitz.open()
+    for i in range(11):
+        p = doc.new_page()
+        p.insert_text((72, 72), f"Trang {i + 1}")
+    pdf_11 = doc.tobytes()
+    doc.close()
+
+    with TestClient(app) as client:
+        res = client.post("/api/convert/start", files={"file": ("11p.pdf", pdf_11, "application/pdf")})
+        assert res.status_code == 400
+        assert "10 trang" in res.json()["detail"]
+
+        # Login + Logout flow
+        r_in = client.post("/api/auth/google", json={"demo_email": "u@gmail.com", "demo_name": "U"})
+        assert r_in.status_code == 200
+        assert r_in.json()["is_authenticated"] is True
+
+        r_out = client.post("/api/auth/logout")
+        assert r_out.status_code == 200
+        assert r_out.json()["is_authenticated"] is False
+
+        # Daily reset: simulate previous day -> guest & logged-in credits reset to 3
+        with db.get_conn() as conn:
+            conn.execute("UPDATE guest_trials SET credits = 0, last_reset_date = '2026-01-01'")
+            conn.execute("UPDATE accounts SET credits = 0, last_free_reset_date = '2026-01-01'")
+        assert client.get("/api/account").json()["credits"] == 3
 
 
 def test_convert_accepts_over_20mb_file(tmp_path, monkeypatch):

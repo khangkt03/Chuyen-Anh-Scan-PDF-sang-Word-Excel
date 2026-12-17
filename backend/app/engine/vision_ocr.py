@@ -403,31 +403,56 @@ def _extract_page_with_gemini(png_bytes: bytes, page_num: int, api_key: str, mod
     is_landscape = img_w > img_h * 1.12
 
     client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=model,
-        contents=[
-            types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
-            f"{VISION_PROMPT}\nĐây là trang số {page_num}. Hãy trả về JSON của một `DocumentPage`.",
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=DocumentPage,
-            temperature=0.1,
-        ),
-    )
-    if not response.text:
-        reason = "UNKNOWN"
-        if response.candidates:
-            reason = str(response.candidates[0].finish_reason)
-        raise RuntimeError(f"GEMINI_BLOCKED:{reason}")
-    data = json.loads(response.text)
-    page = DocumentPage.model_validate(data)
-    _sanitize_blocks(page.blocks)
-    page.page_number = page_num
-    page.orientation = "landscape" if is_landscape else "portrait"
-    page.width_cm = 29.7 if is_landscape else 21.0
-    page.height_cm = 21.0 if is_landscape else 29.7
-    return page
+    prompt = f"{VISION_PROMPT}\nĐây là trang số {page_num}. Hãy trả về JSON của một `DocumentPage`."
+    candidates = [model]
+    if model != "gemini-2.5-flash-lite":
+        candidates.append("gemini-2.5-flash-lite")
+
+    last_exc: Exception | None = None
+    response = None
+    for idx, mdl in enumerate(candidates):
+        use_schema = True
+        for attempt in range(2):
+            try:
+                cfg = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=DocumentPage if use_schema else None,
+                    temperature=0.1,
+                )
+                response = client.models.generate_content(
+                    model=mdl,
+                    contents=[types.Part.from_bytes(data=png_bytes, mime_type="image/png"), prompt],
+                    config=cfg,
+                )
+                if response.text:
+                    data = json.loads(response.text)
+                    page = DocumentPage.model_validate(data)
+                    _sanitize_blocks(page.blocks)
+                    page.page_number = page_num
+                    page.orientation = "landscape" if is_landscape else "portrait"
+                    page.width_cm = 29.7 if is_landscape else 21.0
+                    page.height_cm = 21.0 if is_landscape else 29.7
+                    return page
+                reason = str(response.candidates[0].finish_reason) if response.candidates else "UNKNOWN"
+                raise RuntimeError(f"GEMINI_BLOCKED:{reason}")
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                if "RECITATION" in msg:
+                    raise
+                if use_schema and ("400" in msg or "INVALID_ARGUMENT" in msg or "schema" in msg.lower()):
+                    use_schema = False
+                    continue
+                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg or "503" in msg) and attempt == 0:
+                    import time as _t
+                    _t.sleep(1.2)
+                    continue
+                break
+        if idx < len(candidates) - 1:
+            continue
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _sanitize_blocks(blocks: list) -> None:
@@ -479,10 +504,13 @@ def _ocr_region_smart(png_bytes: bytes, page_num: int, effective_key: str, model
         return pg, "gemini-vision", None
     except Exception as exc:
         msg = str(exc)
+        print(f"[VisionOCR] page={page_num} fallback error ({type(exc).__name__}): {msg[:240]}")
         if "RECITATION" in msg:
             warn = f"Trang {page_num}: Vision AI bị chặn bộ lọc bản quyền (RECITATION), đã tự chuyển sang Offline VietOCR."
+        elif "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+            warn = f"Trang {page_num}: Gemini API hết hạn mức (429), đã tự chuyển sang Offline VietOCR."
         else:
-            warn = f"Trang {page_num}: Vision AI tạm gián đoạn, đã chuyển sang Offline VietOCR."
+            warn = f"Trang {page_num}: Vision AI tạm gián đoạn ({type(exc).__name__}), đã chuyển sang Offline VietOCR."
         return extract_page_offline(png_bytes, page_num), "local-vietocr-fallback", warn
 
 

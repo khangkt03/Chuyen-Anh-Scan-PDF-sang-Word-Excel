@@ -76,6 +76,7 @@ class DocumentPage(BaseModel):
 class DocumentIR(BaseModel):
     title: str = "Tài liệu đã chuyển đổi"
     font_name: str = "Times New Roman"
+    font_size: float | None = None
     engine_used: str = "gemini-vision"
     warnings: list[str] = Field(default_factory=list)
     pages: list[DocumentPage] = Field(default_factory=list)

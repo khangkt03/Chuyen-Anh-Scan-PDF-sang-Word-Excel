@@ -1048,7 +1048,69 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 for ln in left_hdr + right_hdr:
                     header_used.add(id(ln))
 
+        # Step 3b: Detect horizontal divider rules (outside detected tables) for header/footer borders
+        h_rules_y: list[float] = []
+        _, bin_inv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, int(work_w * 0.16)), 1))
+        h_mask = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kern)
+        num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(h_mask)
+        for lbl in range(1, num_lbl):
+            rx, ry, rw, rh, _ = stats[lbl]
+            if rw >= int(work_w * 0.15) and rh <= int(10 * scale):
+                rcy = ry + rh / 2.0
+                in_tbl = any(
+                    tb_y0 - 4 <= rcy <= tb_y1 + 4
+                    for tb_y0, tb_y1 in ((t.bbox[1], t.bbox[3]) for t in detected_tables)
+                )
+                if not in_tbl:
+                    h_rules_y.append(rcy)
+
+        # Step 4: Detect contiguous 2-column borderless blocks in body (e.g. Author | Chapter lists)
         body_lines = [ln for ln in lines if id(ln) not in header_used]
+        body_2col_candidates: list[tuple[float, list[tuple[str, str]]]] = []
+        # Check bands in body that were split into 2 segments or have wide internal gap
+        body_bands = [b for b in bands if float(np.mean([(x[1] + x[3]) / 2.0 for x in b])) >= 0.25 * work_h]
+        two_col_band_y: set[int] = set()
+        two_col_rows: list[tuple[float, str, str, float]] = []
+        for band in body_bands:
+            band.sort(key=lambda b: b[0])
+            if len(band) < 2:
+                continue
+            splits_b: list[list[tuple[int, int, int, int]]] = [[band[0]]]
+            for b in band[1:]:
+                if b[0] - splits_b[-1][-1][2] > 0.08 * work_w:
+                    splits_b.append([b])
+                else:
+                    splits_b[-1].append(b)
+            if len(splits_b) == 2:
+                l_seg, r_seg = splits_b[0], splits_b[1]
+                l_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in l_seg))
+                r_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in r_seg))
+                if l_txt and r_txt:
+                    by0 = min(b[1] for b in band)
+                    mid = (l_seg[-1][2] + r_seg[0][0]) / 2.0
+                    two_col_rows.append((float(by0), l_txt, r_txt, mid))
+                    two_col_band_y.add(by0)
+
+        if len(two_col_rows) >= 2:
+            avg_mid = float(np.mean([r[3] for r in two_col_rows]))
+            left_pct_b = round(max(30.0, min(70.0, avg_mid / work_w * 100.0)), 1)
+            positioned_blocks.append((
+                two_col_rows[0][0],
+                HeaderColumnsBlock(
+                    left_width_pct=left_pct_b,
+                    left_lines=[
+                        ParagraphBlock(align="left", space_after_pt=4.0, runs=[TextRun(text=r[1], bold=False, size_pt=12.0)])
+                        for r in two_col_rows
+                    ],
+                    right_lines=[
+                        ParagraphBlock(align="left", space_after_pt=4.0, runs=[TextRun(text=r[2], bold=False, size_pt=12.0)])
+                        for r in two_col_rows
+                    ],
+                ),
+            ))
+            body_lines = [ln for ln in body_lines if ln.y0 not in two_col_band_y]
+
         right_edge = max((ln.x1 for ln in body_lines), default=0)
         text_span = max(1.0, float(right_edge) - left_margin)
         table_ys = [float(pos) for pos, blk in positioned_blocks if isinstance(blk, TableBlock)]
@@ -1057,8 +1119,15 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
         prev_p_entry: tuple[float, ParagraphBlock] | None = None
         for ln in body_lines:
             p_block = _make_paragraph(ln, body_bold_med, left_margin, work_w, gray)
+            # Attach bottom_border if a horizontal rule sits just below this line
+            if any(0 <= (ry - ln.y1) <= 1.6 * med_h for ry in h_rules_y):
+                p_block.bottom_border = True
+            # Footer page number / short footer detection
+            is_footer_line = ln.y_center > 0.86 * work_h and len(ln.text.strip()) <= 24
+            if is_footer_line:
+                p_block.space_before_pt = 16.0
             can_merge = False
-            if prev_ln is not None and prev_p_entry is not None:
+            if prev_ln is not None and prev_p_entry is not None and not is_footer_line and not p_block.bottom_border:
                 prev_p = prev_p_entry[1]
                 has_table_between = any(prev_ln.y0 < ty < ln.y0 for ty in table_ys)
                 prev_txt = "".join(r.text for r in prev_p.runs).rstrip()

@@ -11,6 +11,8 @@ const state = {
   pdfPages: [],
   pdfPageIdx: 0,
   targetFormat: "docx",
+  fontName: localStorage.getItem("fk_font_name") || "Times New Roman",
+  fontSize: localStorage.getItem("fk_font_size") || "13",
   progressTimer: null,
   convertStartMs: 0,
   activeTaskId: null,
@@ -20,7 +22,23 @@ const state = {
   sourceBlobUrl: "",
   sourceIsPdf: false,
   isComparing: false,
+  isAuthenticated: false,
+  hasPaid: false,
+  credits: 3,
+  user: null,
+  pendingTopupPkg: null,
+  authConfig: null,
+  toastTimer: null,
 };
+
+function showToast(msg, type = "success") {
+  const node = el("toast");
+  if (!node) return;
+  node.textContent = msg;
+  node.className = `toast ${type === "info" ? "info" : ""}`.trim();
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => node.classList.add("hidden"), 3200);
+}
 
 const el = (id) => document.getElementById(id);
 
@@ -39,13 +57,114 @@ function updateEngineBadge() {
   el("offlineNotice").classList.toggle("hidden", active);
 }
 
+function syncCreditsUI(credits) {
+  state.credits = Math.max(0, Number(credits ?? state.credits ?? 0));
+  el("creditCount").textContent = state.credits;
+
+  const pill = el("creditPill");
+  if (pill) pill.classList.toggle("credit-pill-empty", state.credits <= 0);
+
+  const banner = el("creditAlertBanner");
+  const textEl = el("creditAlertText");
+  const actionBtn = el("btnCreditAlertAction");
+  if (banner && textEl && actionBtn) {
+    if (state.credits <= 0) {
+      banner.classList.remove("hidden");
+      if (state.isAuthenticated) {
+        textEl.textContent = "Bạn đã hết lượt chuyển đổi. Vui lòng nạp thêm Xu để tiếp tục.";
+        actionBtn.textContent = "+ Nạp Xu ngay";
+      } else {
+        textEl.textContent = "Bạn đã dùng hết 3 lượt miễn phí. Đăng nhập Google để mua gói tiếp tục.";
+        actionBtn.textContent = "Đăng nhập Google";
+      }
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  const btn = el("btnConvert");
+  if (btn && !btn.classList.contains("is-loading")) {
+    btn.classList.toggle("btn-convert-blocked", state.credits <= 0);
+    el("convertBtnText").textContent = state.credits <= 0
+      ? (state.isAuthenticated ? "Hết lượt — Bấm để nạp Xu" : "Hết 3 lượt free — Đăng nhập Google")
+      : (state.targetFormat === "xlsx" ? "Chuyển đổi sang Excel (.xlsx)" : "Chuyển đổi sang Word (.docx)");
+  }
+}
+
+function renderAuthUI(data) {
+  state.isAuthenticated = Boolean(data.is_authenticated);
+  state.hasPaid = Boolean(data.has_paid);
+  state.user = state.isAuthenticated ? { name: data.name || data.email, email: data.email, avatar: data.avatar_url } : null;
+
+  if (el("creditLabel")) {
+    el("creditLabel").textContent = state.isAuthenticated ? "Lượt:" : "Lượt free (≤10 trang):";
+  }
+  syncCreditsUI(data.credits);
+
+  const btnLoginWrap = el("btnLoginWrap");
+  const btnLogin = el("btnLogin");
+  const userPill = el("userPill");
+  if (state.isAuthenticated && state.user) {
+    if (btnLoginWrap) btnLoginWrap.classList.add("hidden");
+    if (btnLogin) btnLogin.classList.add("hidden");
+    if (userPill) {
+      userPill.classList.remove("hidden");
+      el("userName").textContent = state.user.name || state.user.email || "Google";
+      const avatar = el("userAvatar");
+      const initial = el("userInitial");
+      if (state.user.avatar) {
+        avatar.src = state.user.avatar;
+        avatar.classList.remove("hidden");
+        initial.classList.add("hidden");
+      } else {
+        avatar.classList.add("hidden");
+        initial.classList.remove("hidden");
+        initial.textContent = (state.user.name || "G").trim().charAt(0).toUpperCase();
+      }
+    }
+  } else {
+    if (btnLoginWrap) btnLoginWrap.classList.remove("hidden");
+    if (btnLogin) btnLogin.classList.remove("hidden");
+    if (userPill) userPill.classList.add("hidden");
+    initTopbarGoogleButton();
+  }
+}
+
+async function initTopbarGoogleButton() {
+  const topSlot = el("topbarGoogleBtn");
+  const fallbackBtn = el("btnLogin");
+  if (!topSlot || state.isAuthenticated) return;
+  try {
+    const cfg = await fetchAuthConfig();
+    if (!cfg.google_client_id) return;
+    await loadGsiScript();
+    if (!state.gsiInitialized) {
+      window.google.accounts.id.initialize({
+        client_id: cfg.google_client_id,
+        callback: (resp) => completeGoogleLogin({ id_token: resp.credential }),
+      });
+      state.gsiInitialized = true;
+    }
+    topSlot.innerHTML = "";
+    window.google.accounts.id.renderButton(topSlot, {
+      theme: "outline",
+      size: "large",
+      text: "signin_with",
+      shape: "pill",
+    });
+    if (fallbackBtn) fallbackBtn.classList.add("hidden");
+  } catch {
+    if (fallbackBtn) fallbackBtn.classList.remove("hidden");
+  }
+}
+
 async function loadAccount() {
   const res = await fetch("/api/account", { headers: headers() });
   const data = await res.json();
   state.accountId = data.account_id;
   localStorage.setItem("fk_account_id", data.account_id);
   state.hasServerKey = data.has_server_gemini_key;
-  el("creditCount").textContent = data.credits;
+  renderAuthUI(data);
   updateEngineBadge();
   loadHistory();
   loadLandingPricing();
@@ -485,24 +604,48 @@ function setConvertLoading(isLoading) {
   el("convertDots").classList.toggle("hidden", !isLoading);
 
   clearInterval(state.progressTimer);
+  const taskActions = el("convertTaskActions");
+  const btnPause = el("btnPauseResume");
   if (isLoading) {
+    state.convertPaused = false;
     state.convertStartMs = performance.now();
     el("progressWrap").classList.remove("hidden");
+    if (taskActions) taskActions.classList.remove("hidden");
+    if (btnPause) {
+      btnPause.classList.add("hidden");
+      btnPause.textContent = "Tạm dừng";
+      btnPause.disabled = false;
+    }
+    if (el("btnCancelConvert")) el("btnCancelConvert").disabled = false;
     setProgress(2);
     el("progressTime").textContent = "0.0s";
     state.progressTimer = setInterval(() => {
-      el("progressTime").textContent = formatDuration(performance.now() - state.convertStartMs);
+      if (!state.convertPaused) {
+        el("progressTime").textContent = formatDuration(performance.now() - state.convertStartMs);
+      }
     }, 250);
   } else {
-    el("convertBtnText").textContent = state.targetFormat === "xlsx"
-      ? "Chuyển đổi sang Excel (.xlsx)"
-      : "Chuyển đổi sang Word (.docx)";
+    if (taskActions) taskActions.classList.add("hidden");
+    syncCreditsUI(state.credits);
   }
 }
 
 async function handleConvert() {
   if (!state.selectedFile) return;
   const btn = el("btnConvert");
+  if (state.credits <= 0) {
+    el("progressWrap").classList.add("hidden");
+    el("statusMsg").classList.add("error");
+    if (!state.isAuthenticated) {
+      el("statusMsg").textContent = "Đã hết 3 lượt miễn phí. Vui lòng đăng nhập Google để mua gói.";
+      state.pendingTopupPkg = "__open__";
+      openAuthModal("Đã hết 3 lượt miễn phí.", btn);
+    } else {
+      el("statusMsg").textContent = "Hết lượt chuyển đổi. Vui lòng nạp thêm Xu qua VietQR.";
+      openTopupModal(null, btn);
+    }
+    return;
+  }
   setConvertLoading(true);
   el("btnDownloadDocx").disabled = true;
   el("btnDownloadXlsx").disabled = true;
@@ -530,6 +673,9 @@ async function handleConvert() {
 
     const taskId = startData.task_id;
     state.activeTaskId = taskId;
+    if (el("btnPauseResume")) {
+      el("btnPauseResume").classList.toggle("hidden", (startData.total_pages || 1) <= 1);
+    }
     initProgressivePreview(startData.pages_meta);
     el("statusMsg").textContent = `Đang chuyển đổi 0/${startData.total_pages} trang...`;
 
@@ -540,10 +686,21 @@ async function handleConvert() {
       if (!pRes.ok) throw new Error(prog.detail || "Mất kết nối tiến trình chuyển đổi");
 
       applyProgressSnapshot(prog);
-      if (prog.status === "running") {
-        el("statusMsg").textContent = `Đang chuyển đổi ${prog.completed_count}/${prog.total_pages} trang — trang ${prog.current_page_number} (${prog.current_page_pct}%)...`;
+      if (prog.status === "running" || prog.status === "paused") {
+        state.convertPaused = prog.status === "paused";
+        if (el("btnPauseResume")) {
+          el("btnPauseResume").textContent = state.convertPaused ? "Tiếp tục" : "Tạm dừng";
+        }
+        el("statusMsg").textContent = state.convertPaused
+          ? `Đã tạm dừng ở ${prog.completed_count}/${prog.total_pages} trang — bấm Tiếp tục để chạy nốt.`
+          : `Đang chuyển đổi ${prog.completed_count}/${prog.total_pages} trang — trang ${prog.current_page_number} (${prog.current_page_pct}%)...`;
         await new Promise((r) => setTimeout(r, 450));
         continue;
+      }
+      if (prog.status === "cancelled") {
+        el("statusMsg").classList.remove("error");
+        el("statusMsg").textContent = "Đã hủy chuyển đổi.";
+        return;
       }
       if (prog.status === "error") {
         throw new Error(prog.error || "Chuyển đổi thất bại");
@@ -557,7 +714,7 @@ async function handleConvert() {
     const elapsedStr = formatDuration(finalProg.elapsed_ms || (performance.now() - state.convertStartMs));
     setProgress(100);
     el("progressTime").textContent = elapsedStr;
-    el("creditCount").textContent = finalProg.credits_remaining;
+    syncCreditsUI(finalProg.credits_remaining);
     el("btnDownloadDocx").disabled = false;
     el("btnDownloadXlsx").disabled = false;
     el("btnCompareToggle").classList.remove("hidden");
@@ -574,7 +731,12 @@ async function handleConvert() {
     el("progressTime").textContent = formatDuration(performance.now() - state.convertStartMs);
     el("statusMsg").classList.add("error");
     el("statusMsg").textContent = err.message;
-    if (err.message.includes("Hết lượt")) openTopupModal(null, btn);
+    if (err.message.includes("OUT_OF_FREE_TRIALS")) {
+      state.pendingTopupPkg = "__open__";
+      openAuthModal("Hết lượt miễn phí.", btn);
+    } else if (err.message.includes("Hết lượt")) {
+      openTopupModal(null, btn);
+    }
   } finally {
     state.activeTaskId = null;
     setConvertLoading(false);
@@ -672,7 +834,116 @@ function closeModal(modalId) {
   state.lastFocusedEl = null;
 }
 
+async function fetchAuthConfig() {
+  if (state.authConfig) return state.authConfig;
+  const res = await fetch("/api/auth/config");
+  state.authConfig = await res.json();
+  return state.authConfig;
+}
+
+function loadGsiScript() {
+  if (window.google && window.google.accounts && window.google.accounts.id) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-gsi="1"]');
+    if (existing) {
+      existing.addEventListener("load", resolve);
+      existing.addEventListener("error", reject);
+      return;
+    }
+    const s = document.createElement("script");
+    s.src = "https://accounts.google.com/gsi/client";
+    s.async = true;
+    s.defer = true;
+    s.dataset.gsi = "1";
+    s.onload = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+async function completeGoogleLogin(payload) {
+  el("authErrorMsg").textContent = "";
+  const res = await fetch("/api/auth/google", {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    el("authErrorMsg").textContent = data.detail || "Đăng nhập Google thất bại.";
+    return;
+  }
+  state.accountId = data.account_id;
+  localStorage.setItem("fk_account_id", data.account_id);
+  renderAuthUI(data);
+  loadHistory();
+  closeModal("modalAuth");
+  showToast(`Đăng nhập thành công: ${data.name || data.email || "Google"}`);
+  if (state.pendingTopupPkg) {
+    const pkg = state.pendingTopupPkg === "__open__" ? null : state.pendingTopupPkg;
+    state.pendingTopupPkg = null;
+    openTopupModal(pkg);
+  }
+}
+
+async function openAuthModal(reasonMsg = null, triggerEl = null) {
+  el("authErrorMsg").textContent = "";
+  const msgEl = el("authModalMsg");
+  if (msgEl) {
+    msgEl.textContent = reasonMsg || "";
+    msgEl.classList.toggle("hidden", !reasonMsg);
+  }
+  openModal("modalAuth", triggerEl);
+
+  const cfg = await fetchAuthConfig();
+  const wrap = el("googleBtnWrap");
+  const demoWrap = el("demoAuthWrap");
+  wrap.innerHTML = "";
+
+  if (cfg.google_client_id) {
+    demoWrap.classList.add("hidden");
+    try {
+      await loadGsiScript();
+      if (!state.gsiInitialized) {
+        window.google.accounts.id.initialize({
+          client_id: cfg.google_client_id,
+          callback: (resp) => completeGoogleLogin({ id_token: resp.credential }),
+        });
+        state.gsiInitialized = true;
+      }
+      window.google.accounts.id.renderButton(wrap, {
+        theme: "outline",
+        size: "large",
+        text: "continue_with",
+        shape: "rectangular",
+        width: 316,
+      });
+    } catch {
+      el("authErrorMsg").textContent = "Không tải được Google Sign-In. Vui lòng thử lại.";
+    }
+  } else if (cfg.allow_demo_auth) {
+    demoWrap.classList.remove("hidden");
+  } else {
+    el("authErrorMsg").textContent = "Chưa cấu hình GOOGLE_CLIENT_ID trên server.";
+  }
+}
+
+async function handleLogout() {
+  const res = await fetch("/api/auth/logout", { method: "POST", headers: headers() });
+  const data = await res.json();
+  state.accountId = data.account_id;
+  localStorage.setItem("fk_account_id", data.account_id);
+  renderAuthUI(data);
+  loadHistory();
+  showToast("Đã đăng xuất tài khoản.", "info");
+}
+
 async function openTopupModal(preselectId = null, triggerEl = null) {
+  if (!state.isAuthenticated) {
+    state.pendingTopupPkg = preselectId || "__open__";
+    openAuthModal(null, triggerEl);
+    return;
+  }
   openModal("modalTopup", triggerEl, el("packageSelect"));
   const data = await fetchPackages();
   const sel = el("packageSelect");
@@ -720,7 +991,7 @@ async function selectPackage(packageId, cardEl, allowDemo) {
       if (d.status === "PAID") {
         el("qrStatus").className = "qr-status paid";
         el("qrStatus").textContent = `Đã thanh toán! +${d.credits_to_add} lượt.`;
-        el("creditCount").textContent = d.account_credits;
+        syncCreditsUI(d.account_credits);
         clearInterval(state.pollTimer);
       }
     };
@@ -734,7 +1005,7 @@ async function selectPackage(packageId, cardEl, allowDemo) {
     if (d.status === "PAID") {
       el("qrStatus").className = "qr-status paid";
       el("qrStatus").textContent = `Đã nhận tiền! +${d.credits_to_add} lượt.`;
-      el("creditCount").textContent = d.account_credits;
+      syncCreditsUI(d.account_credits);
       clearInterval(state.pollTimer);
     }
   }, 2500);
@@ -805,13 +1076,61 @@ el("chkAllPages").onchange = () => {
 };
 el("btnCompareToggle").onclick = () => toggleCompare();
 el("btnConvert").onclick = handleConvert;
+if (el("btnCancelConvert")) {
+  el("btnCancelConvert").onclick = async () => {
+    const tid = state.activeTaskId;
+    if (!tid) return;
+    el("btnCancelConvert").disabled = true;
+    el("statusMsg").textContent = "Đang hủy chuyển đổi...";
+    await fetch(`/api/convert/${tid}/cancel`, { method: "POST" }).catch(() => {});
+  };
+}
+if (el("btnPauseResume")) {
+  el("btnPauseResume").onclick = async () => {
+    const tid = state.activeTaskId;
+    if (!tid) return;
+    const action = state.convertPaused ? "resume" : "pause";
+    await fetch(`/api/convert/${tid}/${action}`, { method: "POST" }).catch(() => {});
+  };
+}
 syncFormatUI();
+function buildDownloadUrl(jobId, fmt) {
+  const f = encodeURIComponent(state.fontName || "Times New Roman");
+  const s = encodeURIComponent(state.fontSize || "13");
+  return `/api/jobs/${jobId}/download/${fmt}?font=${f}&size=${s}`;
+}
+
+function applyPreviewFont() {
+  const wp = el("wordPreview");
+  if (!wp) return;
+  wp.style.setProperty("--preview-font", `"${state.fontName}", "Times New Roman", serif`);
+  wp.style.setProperty("--preview-size", `${state.fontSize}pt`);
+}
+
 el("btnDownloadDocx").onclick = () => {
-  if (state.currentJobId) window.location.href = `/api/jobs/${state.currentJobId}/download/docx`;
+  if (state.currentJobId) window.location.href = buildDownloadUrl(state.currentJobId, "docx");
 };
 el("btnDownloadXlsx").onclick = () => {
-  if (state.currentJobId) window.location.href = `/api/jobs/${state.currentJobId}/download/xlsx`;
+  if (state.currentJobId) window.location.href = buildDownloadUrl(state.currentJobId, "xlsx");
 };
+
+if (el("fontNameSelect")) {
+  el("fontNameSelect").value = state.fontName;
+  el("fontNameSelect").onchange = (e) => {
+    state.fontName = e.target.value;
+    localStorage.setItem("fk_font_name", state.fontName);
+    applyPreviewFont();
+  };
+}
+if (el("fontSizeSelect")) {
+  el("fontSizeSelect").value = state.fontSize;
+  el("fontSizeSelect").onchange = (e) => {
+    state.fontSize = e.target.value;
+    localStorage.setItem("fk_font_size", state.fontSize);
+    applyPreviewFont();
+  };
+}
+applyPreviewFont();
 
 const openSettings = (e) => {
   el("geminiKeyInput").value = state.geminiKey;
@@ -827,6 +1146,22 @@ el("btnSaveSettings").onclick = () => {
   closeModal("modalSettings");
 };
 el("btnOpenTopup").onclick = (e) => openTopupModal(null, e.currentTarget);
+if (el("btnCreditAlertAction")) {
+  el("btnCreditAlertAction").onclick = (e) => openTopupModal(null, e.currentTarget);
+}
+if (el("btnLogin")) {
+  el("btnLogin").onclick = (e) => {
+    state.pendingTopupPkg = null;
+    openAuthModal(null, e.currentTarget);
+  };
+}
+if (el("btnLogout")) el("btnLogout").onclick = handleLogout;
+if (el("btnDemoGoogleLogin")) {
+  el("btnDemoGoogleLogin").onclick = () => {
+    const email = (el("demoEmailInput").value || "").trim() || "khachhang@gmail.com";
+    completeGoogleLogin({ demo_email: email, demo_name: email.split("@")[0] });
+  };
+}
 
 document.querySelectorAll("[data-close]").forEach((btn) => {
   btn.onclick = () => closeModal(btn.dataset.close);

@@ -96,6 +96,7 @@ def build_xlsx_bytes(ir: DocumentIR) -> bytes:
     ws_main = wb.active
     ws_main.title = "Van_ban_chinh"
     font_name = ir.font_name or "Times New Roman"
+    font_size = float(ir.font_size) if ir.font_size else 11.0
 
     table_col_counts: list[int] = []
     for page in ir.pages:
@@ -118,8 +119,8 @@ def build_xlsx_bytes(ir: DocumentIR) -> bytes:
 
                 left_cell = ws_main.cell(row=row_cursor, column=1)
                 right_cell = ws_main.cell(row=row_cursor, column=right_start)
-                left_txt = _apply_runs_to_cell(left_cell, _flatten_paragraph_lines(block.left_lines), font_name)
-                right_txt = _apply_runs_to_cell(right_cell, _flatten_paragraph_lines(block.right_lines), font_name)
+                left_txt = _apply_runs_to_cell(left_cell, _flatten_paragraph_lines(block.left_lines), font_name, font_size)
+                right_txt = _apply_runs_to_cell(right_cell, _flatten_paragraph_lines(block.right_lines), font_name, font_size)
 
                 left_cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
                 right_cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
@@ -142,7 +143,7 @@ def build_xlsx_bytes(ir: DocumentIR) -> bytes:
                     row_cursor += 1
                     continue
                 c = ws_main.cell(row=row_cursor, column=1)
-                _apply_runs_to_cell(c, block.runs, font_name)
+                _apply_runs_to_cell(c, block.runs, font_name, font_size)
                 c.alignment = Alignment(
                     horizontal=block.align if block.align != "justify" else "left",
                     vertical="center",
@@ -184,7 +185,7 @@ def build_xlsx_bytes(ir: DocumentIR) -> bytes:
                             runs = spec.runs if spec.runs else [
                                 TextRun(text=spec.text, bold=spec.bold, italic=spec.italic)
                             ]
-                            txt = _apply_runs_to_cell(excel_cell, runs, font_name)
+                            txt = _apply_runs_to_cell(excel_cell, runs, font_name, font_size)
                             excel_cell.alignment = Alignment(
                                 horizontal=spec.align, vertical="center", wrap_text=True
                             )

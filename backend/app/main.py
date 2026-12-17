@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -8,11 +9,12 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
+from urllib.request import urlopen
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -48,8 +50,52 @@ app.add_middleware(
 )
 
 
+SESSION_COOKIE = "vo_session"
+FREE_PAGE_LIMIT = 10
+
+
 class CreateOrderReq(BaseModel):
     package_id: str
+
+
+class GoogleAuthReq(BaseModel):
+    id_token: str | None = None
+    demo_email: str | None = None
+    demo_name: str | None = None
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return (request.client.host if request.client else None) or "127.0.0.1"
+
+
+def _resolve_actor(request: Request, x_account_id: str | None) -> tuple[dict, str]:
+    ip = _client_ip(request)
+    token = request.cookies.get(SESSION_COOKIE)
+    acc = db.get_account_by_session(token)
+    if acc:
+        return acc, ip
+    return db.resolve_guest_account(x_account_id, ip), ip
+
+
+def _public_account_payload(acc: dict) -> dict:
+    is_guest = bool(acc.get("is_guest", 1))
+    has_paid = bool(acc.get("has_paid", 0))
+    return {
+        "account_id": acc["account_id"],
+        "credits": int(acc["credits"]),
+        "total_used": int(acc["total_used"]),
+        "is_guest": is_guest,
+        "is_authenticated": not is_guest,
+        "has_paid": has_paid,
+        "free_page_limit": None if has_paid else FREE_PAGE_LIMIT,
+        "email": acc.get("email"),
+        "name": acc.get("name"),
+        "avatar_url": acc.get("avatar_url"),
+        "has_server_gemini_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+    }
 
 
 def _vietqr_url(order_code: str, amount_vnd: int) -> str:
@@ -66,13 +112,76 @@ def health():
     return {"status": "ok", "has_server_gemini_key": bool(os.getenv("GEMINI_API_KEY", "").strip())}
 
 
-@app.get("/api/account")
-def get_account(x_account_id: str | None = Header(default=None)):
-    acc = db.ensure_account(x_account_id)
+@app.get("/api/auth/config")
+def get_auth_config():
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
     return {
-        **acc,
-        "has_server_gemini_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "google_client_id": client_id,
+        "allow_demo_auth": os.getenv("ALLOW_DEMO_PAYMENT", "true").lower() == "true" and not client_id,
     }
+
+
+@app.post("/api/auth/google")
+async def auth_google(req: GoogleAuthReq, request: Request, response: Response):
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    ip = _client_ip(request)
+
+    if req.id_token:
+        def _verify() -> dict:
+            with urlopen(f"https://oauth2.googleapis.com/tokeninfo?id_token={quote(req.id_token)}", timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            info = await run_in_threadpool(_verify)
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail=f"Token Google không hợp lệ: {exc}") from exc
+
+        if client_id and info.get("aud") != client_id:
+            raise HTTPException(status_code=401, detail="Token Google không khớp GOOGLE_CLIENT_ID.")
+        if str(info.get("email_verified", "")).lower() != "true" or not info.get("sub"):
+            raise HTTPException(status_code=401, detail="Tài khoản Google chưa xác minh email.")
+
+        google_sub = str(info["sub"])
+        email = str(info.get("email", ""))
+        name = str(info.get("name") or email.split("@")[0])
+        avatar_url = str(info.get("picture") or "")
+    elif os.getenv("ALLOW_DEMO_PAYMENT", "true").lower() == "true" and not client_id:
+        email = (req.demo_email or "demo@gmail.com").strip().lower()
+        name = (req.demo_name or email.split("@")[0]).strip()
+        google_sub = f"demo_{email}"
+        avatar_url = ""
+    else:
+        raise HTTPException(status_code=400, detail="Thiếu Google id_token.")
+
+    acc, token = db.login_or_create_google_account(
+        google_sub=google_sub,
+        email=email,
+        name=name,
+        avatar_url=avatar_url,
+        ip_key=ip,
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=30 * 86400,
+    )
+    return _public_account_payload(acc)
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response, x_account_id: str | None = Header(default=None)):
+    db.delete_session(request.cookies.get(SESSION_COOKIE))
+    response.delete_cookie(SESSION_COOKIE)
+    guest = db.resolve_guest_account(x_account_id, _client_ip(request))
+    return _public_account_payload(guest)
+
+
+@app.get("/api/account")
+def get_account(request: Request, x_account_id: str | None = Header(default=None)):
+    acc, _ = _resolve_actor(request, x_account_id)
+    return _public_account_payload(acc)
 
 
 @app.get("/api/packages")
@@ -89,8 +198,10 @@ def list_packages():
 
 
 @app.post("/api/orders")
-def create_order(req: CreateOrderReq, x_account_id: str | None = Header(default=None)):
-    acc = db.ensure_account(x_account_id)
+def create_order(req: CreateOrderReq, request: Request, x_account_id: str | None = Header(default=None)):
+    acc, _ = _resolve_actor(request, x_account_id)
+    if acc.get("is_guest", 1):
+        raise HTTPException(status_code=401, detail="AUTH_REQUIRED: Vui lòng đăng nhập Google trước khi mua gói.")
     try:
         order = db.create_order(acc["account_id"], req.package_id)
     except ValueError as e:
@@ -165,15 +276,21 @@ async def preview_pdf(file: UploadFile = File(...)):
 
 @app.post("/api/convert")
 async def convert_document(
+    request: Request,
     file: UploadFile = File(...),
     gemini_api_key: str | None = Form(default=None),
     page_from: int | None = Form(default=None),
     page_to: int | None = Form(default=None),
     x_account_id: str | None = Header(default=None),
 ):
-    acc = db.ensure_account(x_account_id)
+    acc, ip_key = _resolve_actor(request, x_account_id)
     if acc["credits"] <= 0:
-        raise HTTPException(status_code=402, detail="Hết lượt chuyển đổi miễn phí. Vui lòng nạp thêm Xu qua VietQR.")
+        msg = (
+            "OUT_OF_FREE_TRIALS: Hết 3 lượt miễn phí. Vui lòng đăng nhập Google để mua gói tiếp tục."
+            if acc.get("is_guest", 1)
+            else "Hết lượt chuyển đổi. Vui lòng nạp thêm Xu qua VietQR."
+        )
+        raise HTTPException(status_code=402, detail=msg)
 
     filename = file.filename or "document.png"
     ext = Path(filename).suffix.lower()
@@ -197,6 +314,12 @@ async def convert_document(
             detail="Không trích xuất được nội dung từ ảnh ở chế độ Offline. Vui lòng nhập Gemini API Key (góc trên phải) để bật Vision AI.",
         )
 
+    if not acc.get("has_paid", 0) and len(ir.pages) > FREE_PAGE_LIMIT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Gói miễn phí giới hạn tối đa {FREE_PAGE_LIMIT} trang mỗi lần (hiện có {len(ir.pages)} trang). Vui lòng chọn khoảng ≤ {FREE_PAGE_LIMIT} trang hoặc đăng nhập mua gói.",
+        )
+
     job_id = db.save_job(
         account_id=acc["account_id"],
         filename=filename,
@@ -204,8 +327,7 @@ async def convert_document(
         page_count=len(ir.pages),
         ir_json=ir.model_dump_json(),
     )
-    # Chỉ trừ lượt khi chạy Vision AI (hoặc PDF native thành công); không trừ oan nếu fallback offline
-    remaining = db.consume_credit(acc["account_id"]) if ir.engine_used == "gemini-vision" else acc["credits"]
+    remaining = db.consume_credit(acc["account_id"], ip_key=ip_key)
     return {
         "job_id": job_id,
         "filename": filename,
@@ -235,6 +357,7 @@ def _prune_old_tasks() -> None:
 def _run_conversion_task(
     task_id: str,
     account_id: str,
+    ip_key: str,
     initial_credits: int,
     raw_bytes: bytes,
     filename: str,
@@ -246,6 +369,28 @@ def _run_conversion_task(
     warnings: list[str] = []
     engine_used = "local-vietocr"
 
+    def _check_control() -> bool:
+        """Return True if cancelled; block while paused."""
+        while True:
+            with ACTIVE_TASKS_LOCK:
+                t = ACTIVE_TASKS.get(task_id)
+                if not t:
+                    return True
+                if t.get("cancel_requested"):
+                    t["status"] = "cancelled"
+                    t["finished_at"] = time.monotonic()
+                    t["updated_at"] = t["finished_at"]
+                    return True
+                if not t.get("pause_requested"):
+                    if t["status"] == "paused":
+                        t["status"] = "running"
+                        t["updated_at"] = time.monotonic()
+                    return False
+                if t["status"] != "paused":
+                    t["status"] = "paused"
+                    t["updated_at"] = time.monotonic()
+            time.sleep(0.25)
+
     def on_stage(pno: int, pct: int) -> None:
         with ACTIVE_TASKS_LOCK:
             t = ACTIVE_TASKS.get(task_id)
@@ -255,6 +400,8 @@ def _run_conversion_task(
                 t["updated_at"] = time.monotonic()
 
     try:
+        if _check_control():
+            return
         for pg, pg_engine, warn in iter_document_pages(
             raw_bytes,
             filename,
@@ -263,6 +410,8 @@ def _run_conversion_task(
             page_to=page_to,
             on_page_stage=on_stage,
         ):
+            if _check_control():
+                return
             pages.append(pg)
             if pg_engine == "pdf-native":
                 engine_used = "pdf-native"
@@ -281,6 +430,8 @@ def _run_conversion_task(
                         t["warnings"].append(warn)
                     t["current_page_pct"] = 100
                     t["updated_at"] = time.monotonic()
+            if _check_control():
+                return
 
         has_content = any(len(p.blocks) > 0 for p in pages)
         if not has_content:
@@ -306,7 +457,7 @@ def _run_conversion_task(
             page_count=len(ir.pages),
             ir_json=ir.model_dump_json(),
         )
-        remaining = db.consume_credit(account_id) if ir.engine_used == "gemini-vision" else initial_credits
+        remaining = db.consume_credit(account_id, ip_key=ip_key)
         with ACTIVE_TASKS_LOCK:
             t = ACTIVE_TASKS.get(task_id)
             if t:
@@ -328,6 +479,7 @@ def _run_conversion_task(
 
 @app.post("/api/convert/start")
 async def start_convert_job(
+    request: Request,
     file: UploadFile = File(...),
     gemini_api_key: str | None = Form(default=None),
     page_from: int | None = Form(default=None),
@@ -335,9 +487,14 @@ async def start_convert_job(
     x_account_id: str | None = Header(default=None),
 ):
     _prune_old_tasks()
-    acc = db.ensure_account(x_account_id)
+    acc, ip_key = _resolve_actor(request, x_account_id)
     if acc["credits"] <= 0:
-        raise HTTPException(status_code=402, detail="Hết lượt chuyển đổi miễn phí. Vui lòng nạp thêm Xu qua VietQR.")
+        msg = (
+            "OUT_OF_FREE_TRIALS: Hết 3 lượt miễn phí. Vui lòng đăng nhập Google để mua gói tiếp tục."
+            if acc.get("is_guest", 1)
+            else "Hết lượt chuyển đổi. Vui lòng nạp thêm Xu qua VietQR."
+        )
+        raise HTTPException(status_code=402, detail=msg)
 
     filename = file.filename or "document.png"
     ext = Path(filename).suffix.lower()
@@ -354,6 +511,12 @@ async def start_convert_job(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"File ảnh hoặc PDF không hợp lệ: {exc}") from exc
+
+    if not acc.get("has_paid", 0) and len(pages_meta) > FREE_PAGE_LIMIT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Gói miễn phí giới hạn tối đa {FREE_PAGE_LIMIT} trang mỗi lần (hiện có {len(pages_meta)} trang). Vui lòng chọn khoảng ≤ {FREE_PAGE_LIMIT} trang hoặc đăng nhập mua gói.",
+        )
 
     task_id = uuid.uuid4().hex[:14]
     now = time.monotonic()
@@ -372,6 +535,8 @@ async def start_convert_job(
             "job_id": None,
             "credits_remaining": acc["credits"],
             "error": None,
+            "cancel_requested": False,
+            "pause_requested": False,
             "started_at": now,
             "finished_at": None,
             "updated_at": now,
@@ -382,6 +547,7 @@ async def start_convert_job(
         args=(
             task_id,
             acc["account_id"],
+            ip_key,
             acc["credits"],
             raw_bytes,
             filename,
@@ -428,6 +594,39 @@ def get_convert_progress(task_id: str, after: int = 0):
         }
 
 
+def _update_task_control(task_id: str, **flags: bool) -> dict:
+    with ACTIVE_TASKS_LOCK:
+        t = ACTIVE_TASKS.get(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="TASK_NOT_FOUND")
+        if t["status"] in ("done", "error", "cancelled"):
+            return {"task_id": task_id, "status": t["status"]}
+        t.update(flags)
+        if flags.get("cancel_requested"):
+            t["status"] = "cancelled"
+        elif flags.get("pause_requested") is True:
+            t["status"] = "paused"
+        elif flags.get("pause_requested") is False:
+            t["status"] = "running"
+        t["updated_at"] = time.monotonic()
+        return {"task_id": task_id, "status": t["status"]}
+
+
+@app.post("/api/convert/{task_id}/cancel")
+def cancel_convert_job(task_id: str):
+    return _update_task_control(task_id, cancel_requested=True)
+
+
+@app.post("/api/convert/{task_id}/pause")
+def pause_convert_job(task_id: str):
+    return _update_task_control(task_id, pause_requested=True)
+
+
+@app.post("/api/convert/{task_id}/resume")
+def resume_convert_job(task_id: str):
+    return _update_task_control(task_id, pause_requested=False)
+
+
 SAMPLE_DIR = Path(__file__).resolve().parent.parent.parent / "Mẫu để test"
 SAMPLES = {
     "cong-van": "mau-cong-van-giai-trinh-ho-so-xac-minh-hd-mua-ban-thuc-te.webp",
@@ -447,18 +646,22 @@ def get_sample_file(sample_id: str):
 
 
 @app.get("/api/jobs")
-def get_jobs(x_account_id: str | None = Header(default=None)):
-    acc = db.ensure_account(x_account_id)
+def get_jobs(request: Request, x_account_id: str | None = Header(default=None)):
+    acc, _ = _resolve_actor(request, x_account_id)
     return {"jobs": db.list_jobs(acc["account_id"])}
 
 
 @app.get("/api/jobs/{job_id}/download/{fmt}")
-def download_job(job_id: str, fmt: str):
+def download_job(job_id: str, fmt: str, font: str | None = None, size: float | None = None):
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="JOB_NOT_FOUND")
 
     ir = DocumentIR.model_validate_json(job["ir_json"])
+    if font and font.strip():
+        ir.font_name = font.strip()[:60]
+    if size is not None:
+        ir.font_size = max(8.0, min(36.0, float(size)))
     stem = Path(job["filename"]).stem or "document"
     if fmt == "docx":
         data = build_docx_bytes(ir)

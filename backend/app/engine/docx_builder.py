@@ -367,12 +367,37 @@ def _render_columns_block(container, block: ColumnsBlock, usable_cm: float, font
             trail_p.paragraph_format.space_after = Pt(0)
 
 
+def _override_ir_font_size(ir: DocumentIR, size_pt: float) -> None:
+    def _walk(blocks):
+        for blk in blocks:
+            if isinstance(blk, HeaderColumnsBlock):
+                for line in blk.left_lines + blk.right_lines:
+                    for r in line.runs:
+                        r.size_pt = size_pt
+            elif isinstance(blk, ParagraphBlock):
+                for r in blk.runs:
+                    r.size_pt = size_pt
+            elif isinstance(blk, TableBlock):
+                for row in blk.rows:
+                    for cell in row:
+                        for r in cell.runs:
+                            r.size_pt = size_pt
+            elif isinstance(blk, ColumnsBlock):
+                for col in blk.columns:
+                    _walk(col)
+
+    for page in ir.pages:
+        _walk(page.blocks)
+
+
 def build_docx_bytes(ir: DocumentIR) -> bytes:
     """Build a format-preserving Vietnamese Word (.docx) document from DocumentIR."""
+    if ir.font_size:
+        _override_ir_font_size(ir, float(ir.font_size))
     doc = Document()
     normal_style = doc.styles["Normal"]
     normal_style.font.name = ir.font_name
-    normal_style.font.size = Pt(12.5)
+    normal_style.font.size = Pt(float(ir.font_size) if ir.font_size else 12.5)
 
     first_page = ir.pages[0] if ir.pages else None
     cur_orient = first_page.orientation if first_page else "portrait"
