@@ -469,12 +469,25 @@ def test_payos_create_link_user_agent_and_2k_package(tmp_path, monkeypatch):
 
 def test_low_ram_mode_offline_ocr(monkeypatch):
     from app.engine import offline_ocr
-    from app.engine.vision_ocr import process_document
+    from app.engine.vision_ocr import iter_document_pages, process_document
 
     monkeypatch.setenv("LOW_RAM_MODE", "1")
-    monkeypatch.setattr(offline_ocr, "_ENGINES", None)
+    offline_ocr._release_det_engine()
+    offline_ocr._release_rec_engines()
     sample = Path(__file__).resolve().parent.parent.parent / "Mẫu để test" / "mau-cong-van-giai-trinh-ho-so-xac-minh-hd-mua-ban-thuc-te.webp"
     ir = process_document(sample.read_bytes(), sample.name, api_key=None)
     assert len(ir.pages) == 1
     assert any(b.type == "header_columns" for b in ir.pages[0].blocks)
-    monkeypatch.setattr(offline_ocr, "_ENGINES", None)
+    assert offline_ocr._DET_ENGINE is None
+    assert offline_ocr._REC_ENGINES is None
+
+    pages_from_path = list(iter_document_pages(None, sample.name, api_key=None, file_path=sample))
+    assert len(pages_from_path) == 1
+    assert offline_ocr._DET_ENGINE is None
+    assert offline_ocr._REC_ENGINES is None
+
+
+def test_head_root_returns_200():
+    with TestClient(app) as client:
+        res = client.head("/")
+        assert res.status_code == 200

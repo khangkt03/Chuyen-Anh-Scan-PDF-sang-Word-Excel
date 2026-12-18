@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import gc
 import json
 import math
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from io import BytesIO
@@ -32,22 +35,64 @@ RAPID_DET_PATH = MODELS_DIR / "rapidocr" / "PP-OCRv6_det_small.onnx"
 VIETOCR_DIR = MODELS_DIR / "vietocr_onnx"
 
 _ENGINE_LOCK = threading.Lock()
-_ENGINES: tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession, str] | None = None
+_OCR_PAGE_LOCK = threading.RLock()
+_DET_ENGINE: RapidOCR | None = None
+_REC_ENGINES: tuple[ort.InferenceSession, ort.InferenceSession, list[str]] | None = None
 
 
 def _is_low_ram() -> bool:
     return os.getenv("LOW_RAM_MODE", "").strip().lower() in ("1", "true", "yes")
 
 
-def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession, str]:
-    global _ENGINES
-    if _ENGINES is not None:
-        return _ENGINES
+def _malloc_trim() -> None:
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _get_det_engine() -> RapidOCR:
+    global _DET_ENGINE
+    if _DET_ENGINE is not None:
+        return _DET_ENGINE
     with _ENGINE_LOCK:
-        if _ENGINES is not None:
-            return _ENGINES
+        if _DET_ENGINE is not None:
+            return _DET_ENGINE
         if not RAPID_DET_PATH.exists():
             raise RuntimeError(f"Missing RapidOCR det model: {RAPID_DET_PATH}")
+        low_ram = _is_low_ram()
+        params: dict[str, object] = {
+            "Global.use_det": True,
+            "Global.use_cls": False,
+            "Global.use_rec": False,
+            "Global.log_level": "warning",
+            "Det.model_path": str(RAPID_DET_PATH),
+            "Det.limit_side_len": 960 if low_ram else 1600,
+            "Det.limit_type": "max",
+            "Det.unclip_ratio": 1.8,
+        }
+        if low_ram:
+            params["EngineConfig.onnxruntime.enable_cpu_mem_arena"] = False
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = 1
+            params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        _DET_ENGINE = RapidOCR(params=params)
+        return _DET_ENGINE
+
+
+def _release_det_engine() -> None:
+    global _DET_ENGINE
+    with _ENGINE_LOCK:
+        _DET_ENGINE = None
+
+
+def _get_rec_engines() -> tuple[ort.InferenceSession, ort.InferenceSession, list[str]]:
+    global _REC_ENGINES
+    if _REC_ENGINES is not None:
+        return _REC_ENGINES
+    with _ENGINE_LOCK:
+        if _REC_ENGINES is not None:
+            return _REC_ENGINES
         enc_path = VIETOCR_DIR / "encoder.onnx"
         dec_path = VIETOCR_DIR / "decoder.onnx"
         vocab_path = VIETOCR_DIR / "vocab.json"
@@ -55,18 +100,6 @@ def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession
             raise RuntimeError(f"Missing VietOCR ONNX models in {VIETOCR_DIR}")
 
         low_ram = _is_low_ram()
-        det_engine = RapidOCR(
-            params={
-                "Global.use_det": True,
-                "Global.use_cls": False,
-                "Global.use_rec": False,
-                "Global.log_level": "warning",
-                "Det.model_path": str(RAPID_DET_PATH),
-                "Det.limit_side_len": 1280 if low_ram else 1600,
-                "Det.limit_type": "max",
-                "Det.unclip_ratio": 1.8,
-            }
-        )
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1
         so.inter_op_num_threads = 1
@@ -78,12 +111,24 @@ def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession
         enc = ort.InferenceSession(str(enc_path), sess_options=so, providers=["CPUExecutionProvider"])
         dec = ort.InferenceSession(str(dec_path), sess_options=so, providers=["CPUExecutionProvider"])
         vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
-        _ENGINES = (det_engine, enc, dec, vocab)
-        return _ENGINES
+        _REC_ENGINES = (enc, dec, vocab)
+        return _REC_ENGINES
+
+
+def _release_rec_engines() -> None:
+    global _REC_ENGINES
+    with _ENGINE_LOCK:
+        _REC_ENGINES = None
+
+
+def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession, list[str]]:
+    det_engine = _get_det_engine()
+    enc, dec, vocab = _get_rec_engines()
+    return (det_engine, enc, dec, vocab)
 
 
 def _recognize_single_crop(tight: np.ndarray, is_italic: bool = False) -> str:
-    _, enc, dec, vocab = _get_engines()
+    enc, dec, vocab = _get_rec_engines()
     h, w = tight.shape[:2]
     if h < 4 or w < 2:
         return ""
@@ -826,8 +871,14 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
     if _allow_split and is_landscape:
         split_x = _detect_two_column_gutter(orig_rgb)
         if split_x is not None:
-            left_pg = extract_page_offline(_rgb_to_png_bytes(orig_rgb[:, :split_x]), page_num, _allow_split=False)
-            right_pg = extract_page_offline(_rgb_to_png_bytes(orig_rgb[:, split_x:]), page_num, _allow_split=False)
+            left_w_pct = round((split_x / float(orig_w)) * 100.0, 1)
+            left_png = _rgb_to_png_bytes(orig_rgb[:, :split_x])
+            right_png = _rgb_to_png_bytes(orig_rgb[:, split_x:])
+            del orig_rgb, pil_img
+            left_pg = extract_page_offline(left_png, page_num, _allow_split=False)
+            del left_png
+            right_pg = extract_page_offline(right_png, page_num, _allow_split=False)
+            del right_png
             return DocumentPage(
                 page_number=page_num,
                 orientation="landscape",
@@ -835,397 +886,416 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 height_cm=21.0,
                 blocks=[
                     ColumnsBlock(
-                        left_width_pct=round((split_x / float(orig_w)) * 100.0, 1),
+                        left_width_pct=left_w_pct,
                         left_blocks=left_pg.blocks,
                         right_blocks=right_pg.blocks,
                     )
                 ],
             )
 
-    upscale_thresh = 850 if _is_low_ram() else 1000
-    scale = 2.0 if orig_w < upscale_thresh else 1.0
-    work_rgb = (
-        cv2.resize(orig_rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        if scale != 1.0
-        else orig_rgb
-    )
-    work_h, work_w = work_rgb.shape[:2]
-    gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+    low_ram = _is_low_ram()
+    lock_ctx = _OCR_PAGE_LOCK if low_ram else contextlib.nullcontext()
+    with lock_ctx:
+        upscale_thresh = 600 if low_ram else 1000
+        scale = 2.0 if orig_w < upscale_thresh else 1.0
+        work_rgb = (
+            cv2.resize(orig_rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            if scale != 1.0
+            else orig_rgb
+        )
+        work_h, work_w = work_rgb.shape[:2]
+        gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
 
-    # Step 1: Table grid & merge detection
-    detected_tables = _detect_tables(work_rgb, gray, scale)
+        # Step 1: Table grid & merge detection
+        detected_tables = _detect_tables(work_rgb, gray, scale)
 
-    # Step 2: Text box detection via pinned RapidOCR
-    det_engine, _, _, _ = _get_engines()
-    det_res = det_engine(work_rgb)
-    raw_boxes: list[tuple[int, int, int, int]] = []
-    if det_res.boxes is not None:
-        for poly in det_res.boxes:
-            xs = [int(p[0]) for p in poly]
-            ys = [int(p[1]) for p in poly]
-            bx0 = max(0, min(xs))
-            by0 = max(0, min(ys))
-            bx1 = min(work_w, max(xs))
-            by1 = min(work_h, max(ys))
-            if bx1 > bx0 + 2 and by1 > by0 + 2:
-                raw_boxes.append((bx0, by0, bx1, by1))
+        # Phase 1: Text box detection (mutually exclusive with Rec engines in low_ram mode)
+        if low_ram:
+            _release_rec_engines()
+        det_engine = _get_det_engine()
+        det_res = det_engine(work_rgb)
+        raw_boxes: list[tuple[int, int, int, int]] = []
+        if det_res.boxes is not None:
+            for poly in det_res.boxes:
+                xs = [int(p[0]) for p in poly]
+                ys = [int(p[1]) for p in poly]
+                bx0 = max(0, min(xs))
+                by0 = max(0, min(ys))
+                bx1 = min(work_w, max(xs))
+                by1 = min(work_h, max(ys))
+                if bx1 > bx0 + 2 and by1 > by0 + 2:
+                    raw_boxes.append((bx0, by0, bx1, by1))
+        del det_res
+        if low_ram:
+            _release_det_engine()
+            gc.collect()
+            _malloc_trim()
 
-    # Partition boxes into table cells vs outside tables
-    table_cell_boxes: list[dict[tuple[int, int], list[tuple[int, int, int, int]]]] = [
-        {} for _ in detected_tables
-    ]
-    outside_boxes: list[tuple[int, int, int, int]] = []
+        # Partition boxes into table cells vs outside tables
+        table_cell_boxes: list[dict[tuple[int, int], list[tuple[int, int, int, int]]]] = [
+            {} for _ in detected_tables
+        ]
+        outside_boxes: list[tuple[int, int, int, int]] = []
 
-    for box in raw_boxes:
-        cx = (box[0] + box[2]) / 2.0
-        cy = (box[1] + box[3]) / 2.0
-        matched = False
-        for t_idx, tbl in enumerate(detected_tables):
-            tx0, ty0, tx1, ty1 = tbl.bbox
-            if tx0 <= cx <= tx1 and ty0 <= cy <= ty1:
-                for r, c, rs, cs in tbl.cells:
-                    if (
-                        tbl.grid_xs[c] <= cx <= tbl.grid_xs[c + cs]
-                        and tbl.grid_ys[r] <= cy <= tbl.grid_ys[r + rs]
-                    ):
-                        table_cell_boxes[t_idx].setdefault((r, c), []).append(box)
-                        matched = True
+        for box in raw_boxes:
+            cx = (box[0] + box[2]) / 2.0
+            cy = (box[1] + box[3]) / 2.0
+            matched = False
+            for t_idx, tbl in enumerate(detected_tables):
+                tx0, ty0, tx1, ty1 = tbl.bbox
+                if tx0 <= cx <= tx1 and ty0 <= cy <= ty1:
+                    for r, c, rs, cs in tbl.cells:
+                        if (
+                            tbl.grid_xs[c] <= cx <= tbl.grid_xs[c + cs]
+                            and tbl.grid_ys[r] <= cy <= tbl.grid_ys[r + rs]
+                        ):
+                            table_cell_boxes[t_idx].setdefault((r, c), []).append(box)
+                            matched = True
+                            break
+                    if matched:
                         break
-                if matched:
-                    break
-        if not matched:
-            outside_boxes.append(box)
+            if not matched:
+                outside_boxes.append(box)
 
-    # Build TableBlocks
-    positioned_blocks: list[tuple[float, Block]] = []
-    for t_idx, tbl in enumerate(detected_tables):
-        t_block = _build_table_block(tbl, table_cell_boxes[t_idx], work_rgb, gray, scale)
-        positioned_blocks.append((float(tbl.bbox[1]), t_block))
+        # Phase 2: Recognition & layout reconstruction (releases VietOCR Rec ONNX after page)
+        positioned_blocks: list[tuple[float, Block]] = []
+        try:
+            for t_idx, tbl in enumerate(detected_tables):
+                t_block = _build_table_block(tbl, table_cell_boxes[t_idx], work_rgb, gray, scale)
+                positioned_blocks.append((float(tbl.bbox[1]), t_block))
 
-    # Group outside boxes into horizontal bands -> lines (splitting top 25% on wide gaps)
-    if outside_boxes:
-        med_h = float(np.median([b[3] - b[1] for b in outside_boxes]))
-        sorted_out = sorted(outside_boxes, key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
-        bands: list[list[tuple[int, int, int, int]]] = []
-        for b in sorted_out:
-            cy = (b[1] + b[3]) / 2.0
-            if bands and abs(cy - np.mean([(x[1] + x[3]) / 2.0 for x in bands[-1]])) < 0.55 * med_h:
-                bands[-1].append(b)
-            else:
-                bands.append([b])
-
-        # Split bands in top 25% across wide horizontal gap (> 0.06 * work_w),
-        # but track segment count per band so 3+ column top rows don't collapse into 2-col HeaderColumnsBlock.
-        segments: list[tuple[list[tuple[int, int, int, int]], int, int, int]] = []
-        for band in bands:
-            band.sort(key=lambda b: b[0])
-            band_cy = float(np.mean([(b[1] + b[3]) / 2.0 for b in band]))
-            if band_cy < 0.25 * work_h and len(band) > 1:
-                splits: list[list[tuple[int, int, int, int]]] = [[band[0]]]
-                for b in band[1:]:
-                    if b[0] - splits[-1][-1][2] > 0.06 * work_w:
-                        splits.append([b])
+            # Group outside boxes into horizontal bands -> lines (splitting top 25% on wide gaps)
+            if outside_boxes:
+                med_h = float(np.median([b[3] - b[1] for b in outside_boxes]))
+                sorted_out = sorted(outside_boxes, key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
+                bands: list[list[tuple[int, int, int, int]]] = []
+                for b in sorted_out:
+                    cy = (b[1] + b[3]) / 2.0
+                    if bands and abs(cy - np.mean([(x[1] + x[3]) / 2.0 for x in bands[-1]])) < 0.55 * med_h:
+                        bands[-1].append(b)
                     else:
-                        splits[-1].append(b)
-                if len(splits) >= 3:
-                    # 3+ horizontal columns on a single top row -> tabular row, not 2-col header
-                    segments.append((band, 0, work_w, len(splits)))
-                else:
-                    for idx_s, seg in enumerate(splits):
-                        s_left = 0 if idx_s == 0 else (splits[idx_s - 1][-1][2] + seg[0][0]) // 2
-                        s_right = work_w if idx_s == len(splits) - 1 else (seg[-1][2] + splits[idx_s + 1][0][0]) // 2
-                        segments.append((seg, s_left, s_right, len(splits)))
-            else:
-                segments.append((band, 0, work_w, 1))
+                        bands.append([b])
 
-        lines: list[_TextLine] = []
-        line_band_splits: dict[int, int] = {}
-        for seg, bound_left, bound_right, n_splits in segments:
-            seg.sort(key=lambda b: b[0])
-            seg_y0 = min(b[1] for b in seg)
-            seg_y1 = max(b[3] for b in seg)
-            parts: list[str] = []
-            word_spans_for_metrics: list[tuple[int, int]] = []
-
-            for i, (bx0, by0, bx1, by1) in enumerate(seg):
-                raw_t, w_ranges = _recognize_with_internal_dots(work_rgb, gray, bx0, by0, bx1, by1, scale)
-                t = _clean_viet_text(raw_t)
-                word_spans_for_metrics.extend(w_ranges)
-                if not t:
-                    continue
-                if parts:
-                    prev_x1 = seg[i - 1][2]
-                    dot_gap = _detect_dot_run(gray, seg_y0, seg_y1, prev_x1 + 2, bx0 - 2, scale)
-                    if dot_gap:
-                        dots = "." * dot_gap[2]
-                        if parts[-1].endswith("."):
-                            parts.append(f"{dots} {t}")
+                # Split bands in top 25% across wide horizontal gap (> 0.06 * work_w),
+                # but track segment count per band so 3+ column top rows don't collapse into 2-col HeaderColumnsBlock.
+                segments: list[tuple[list[tuple[int, int, int, int]], int, int, int]] = []
+                for band in bands:
+                    band.sort(key=lambda b: b[0])
+                    band_cy = float(np.mean([(b[1] + b[3]) / 2.0 for b in band]))
+                    if band_cy < 0.25 * work_h and len(band) > 1:
+                        splits: list[list[tuple[int, int, int, int]]] = [[band[0]]]
+                        for b in band[1:]:
+                            if b[0] - splits[-1][-1][2] > 0.06 * work_w:
+                                splits.append([b])
+                            else:
+                                splits[-1].append(b)
+                        if len(splits) >= 3:
+                            # 3+ horizontal columns on a single top row -> tabular row, not 2-col header
+                            segments.append((band, 0, work_w, len(splits)))
                         else:
-                            parts.append(f" {dots} {t}")
+                            for idx_s, seg in enumerate(splits):
+                                s_left = 0 if idx_s == 0 else (splits[idx_s - 1][-1][2] + seg[0][0]) // 2
+                                s_right = work_w if idx_s == len(splits) - 1 else (seg[-1][2] + splits[idx_s + 1][0][0]) // 2
+                                segments.append((seg, s_left, s_right, len(splits)))
                     else:
-                        parts.append(f" {t}")
-                else:
-                    # Check leading dots before first box
-                    lead = _detect_dot_run(gray, seg_y0, seg_y1, max(bound_left, bx0 - int(80 * scale)), bx0 - 2, scale)
-                    if lead:
-                        dots = "." * lead[2]
-                        t_clean = t.lstrip(".- ")
-                        sep = ", " if ("," in t[:4] or t_clean.lower().startswith("ngày")) else " "
-                        parts.append(f"{dots}{sep}{t_clean}")
-                    else:
-                        parts.append(t)
+                        segments.append((band, 0, work_w, 1))
 
-            if not parts:
-                continue
-            full_text = _clean_viet_text("".join(parts))
+                lines: list[_TextLine] = []
+                line_band_splits: dict[int, int] = {}
+                for seg, bound_left, bound_right, n_splits in segments:
+                    seg.sort(key=lambda b: b[0])
+                    seg_y0 = min(b[1] for b in seg)
+                    seg_y1 = max(b[3] for b in seg)
+                    parts: list[str] = []
+                    word_spans_for_metrics: list[tuple[int, int]] = []
 
-            # Check trailing dots after last box
-            last_x1 = seg[-1][2]
-            trail = _detect_dot_run(
-                gray,
-                seg_y0,
-                seg_y1,
-                last_x1 + 2,
-                min(bound_right, int(work_w * 0.94)),
-                scale,
-            )
-            if trail and (trail[0] - last_x1) <= int(65 * scale) and not full_text.endswith("..."):
-                dots = "." * trail[2]
-                full_text = f"{full_text.rstrip('.')} {dots}" if not full_text.endswith(":") else f"{full_text}{dots}"
+                    for i, (bx0, by0, bx1, by1) in enumerate(seg):
+                        raw_t, w_ranges = _recognize_with_internal_dots(work_rgb, gray, bx0, by0, bx1, by1, scale)
+                        t = _clean_viet_text(raw_t)
+                        word_spans_for_metrics.extend(w_ranges)
+                        if not t:
+                            continue
+                        if parts:
+                            prev_x1 = seg[i - 1][2]
+                            dot_gap = _detect_dot_run(gray, seg_y0, seg_y1, prev_x1 + 2, bx0 - 2, scale)
+                            if dot_gap:
+                                dots = "." * dot_gap[2]
+                                if parts[-1].endswith("."):
+                                    parts.append(f"{dots} {t}")
+                                else:
+                                    parts.append(f" {dots} {t}")
+                            else:
+                                parts.append(f" {t}")
+                        else:
+                            # Check leading dots before first box
+                            lead = _detect_dot_run(gray, seg_y0, seg_y1, max(bound_left, bx0 - int(80 * scale)), bx0 - 2, scale)
+                            if lead:
+                                dots = "." * lead[2]
+                                t_clean = t.lstrip(".- ")
+                                sep = ", " if ("," in t[:4] or t_clean.lower().startswith("ngày")) else " "
+                                parts.append(f"{dots}{sep}{t_clean}")
+                            else:
+                                parts.append(t)
 
-            lx0 = min(b[0] for b in seg)
-            lx1 = max(b[2] for b in seg)
-            # Measure stroke boldness and italic shear on actual word spans (excluding dot leaders)
-            m_x0 = min(r[0] for r in word_spans_for_metrics) if word_spans_for_metrics else lx0
-            m_x1 = max(r[1] for r in word_spans_for_metrics) if word_spans_for_metrics else lx1
-            b_score = _stroke_bold_score(gray, m_x0, seg_y0, m_x1, seg_y1)
-            i_pos, i_neg = _italic_score(gray, m_x0, seg_y0, m_x1, seg_y1)
-            ln_obj = _TextLine(
-                x0=lx0,
-                y0=seg_y0,
-                x1=lx1,
-                y1=seg_y1,
-                text=full_text,
-                bold_score=b_score,
-                italic_pos=i_pos,
-                italic_neg=i_neg,
-            )
-            lines.append(ln_obj)
-            line_band_splits[id(ln_obj)] = n_splits
+                    if not parts:
+                        continue
+                    full_text = _clean_viet_text("".join(parts))
 
-        body_scores = [ln.bold_score for ln in lines if not _is_all_caps(ln.text) and ln.bold_score > 0]
-        # Use 25th percentile as regular-text stroke baseline so bold-heavy forms (e.g. surveys) calibrate cleanly
-        body_bold_med = float(np.percentile(body_scores, 25)) if body_scores else 0.0
-        left_margin = float(np.percentile([ln.x0 for ln in lines], 15)) if lines else 0.0
+                    # Check trailing dots after last box
+                    last_x1 = seg[-1][2]
+                    trail = _detect_dot_run(
+                        gray,
+                        seg_y0,
+                        seg_y1,
+                        last_x1 + 2,
+                        min(bound_right, int(work_w * 0.94)),
+                        scale,
+                    )
+                    if trail and (trail[0] - last_x1) <= int(65 * scale) and not full_text.endswith("..."):
+                        dots = "." * trail[2]
+                        full_text = f"{full_text.rstrip('.')} {dots}" if not full_text.endswith(":") else f"{full_text}{dots}"
 
-        # Step 3: 2-Column Borderless Header Detection (top 25% cluster, disjoint x, y overlap, max 2 cols/band)
-        top_candidates = sorted([ln for ln in lines if ln.y_center < 0.25 * work_h], key=lambda l: l.y0)
-        top_lines: list[_TextLine] = []
-        for ln in top_candidates:
-            if top_lines and (ln.y0 - max(t.y1 for t in top_lines)) > 1.15 * med_h:
-                break
-            top_lines.append(ln)
-        has_multi_col_row = any(line_band_splits.get(id(ln), 1) >= 3 for ln in top_lines)
-        left_hdr = sorted([ln for ln in top_lines if ln.x_center < 0.45 * work_w], key=lambda l: l.y_center)
-        right_hdr = sorted([ln for ln in top_lines if ln.x_center > 0.42 * work_w], key=lambda l: l.y_center)
-        header_used: set[int] = set()
+                    lx0 = min(b[0] for b in seg)
+                    lx1 = max(b[2] for b in seg)
+                    # Measure stroke boldness and italic shear on actual word spans (excluding dot leaders)
+                    m_x0 = min(r[0] for r in word_spans_for_metrics) if word_spans_for_metrics else lx0
+                    m_x1 = max(r[1] for r in word_spans_for_metrics) if word_spans_for_metrics else lx1
+                    b_score = _stroke_bold_score(gray, m_x0, seg_y0, m_x1, seg_y1)
+                    i_pos, i_neg = _italic_score(gray, m_x0, seg_y0, m_x1, seg_y1)
+                    ln_obj = _TextLine(
+                        x0=lx0,
+                        y0=seg_y0,
+                        x1=lx1,
+                        y1=seg_y1,
+                        text=full_text,
+                        bold_score=b_score,
+                        italic_pos=i_pos,
+                        italic_neg=i_neg,
+                    )
+                    lines.append(ln_obj)
+                    line_band_splits[id(ln_obj)] = n_splits
 
-        if not has_multi_col_row and left_hdr and right_hdr:
-            disjoint_x = max(ln.x1 for ln in left_hdr) < min(ln.x0 for ln in right_hdr)
-            has_y_overlap = any(
-                abs(l_ln.y_center - r_ln.y_center) < 0.8 * med_h
-                for l_ln in left_hdr
-                for r_ln in right_hdr
-            )
-            if disjoint_x and has_y_overlap:
-                mid_x = (max(ln.x1 for ln in left_hdr) + min(ln.x0 for ln in right_hdr)) / 2.0
-                left_pct = round(max(25.0, min(55.0, mid_x / work_w * 100.0)), 1)
-                right_paragraphs: list[ParagraphBlock] = []
-                for ln in right_hdr:
-                    p = _make_paragraph(ln, body_bold_med, left_margin, work_w, gray, force_align="center")
-                    # Vietnamese official document right-header date line (ngày... tháng... năm...) is italic
-                    if re.search(r"ngày.*tháng.*năm", ln.text, flags=re.IGNORECASE):
-                        for run in p.runs:
-                            run.italic = True
-                            run.bold = False
-                    right_paragraphs.append(p)
-                hdr_block = HeaderColumnsBlock(
-                    left_width_pct=left_pct,
-                    left_lines=[
-                        _make_paragraph(ln, body_bold_med, left_margin, work_w, gray, force_align="center")
-                        for ln in left_hdr
-                    ],
-                    right_lines=right_paragraphs,
-                )
-                positioned_blocks.append((float(min(ln.y0 for ln in left_hdr + right_hdr)), hdr_block))
-                for ln in left_hdr + right_hdr:
-                    header_used.add(id(ln))
+                body_scores = [ln.bold_score for ln in lines if not _is_all_caps(ln.text) and ln.bold_score > 0]
+                # Use 25th percentile as regular-text stroke baseline so bold-heavy forms (e.g. surveys) calibrate cleanly
+                body_bold_med = float(np.percentile(body_scores, 25)) if body_scores else 0.0
+                left_margin = float(np.percentile([ln.x0 for ln in lines], 15)) if lines else 0.0
 
-        # Step 3b: Detect horizontal divider rules & closed rectangular text boxes (outside detected tables)
-        h_rules_y: list[float] = []
-        box_rects: list[tuple[int, int, int, int]] = []
-        _, bin_inv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, int(work_w * 0.16)), 1))
-        h_mask = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kern)
-        num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(h_mask)
-        for lbl in range(1, num_lbl):
-            rx, ry, rw, rh, _ = stats[lbl]
-            if rw >= int(work_w * 0.15) and rh <= int(10 * scale):
-                rcy = ry + rh / 2.0
-                in_tbl = any(
-                    tb_y0 - 4 <= rcy <= tb_y1 + 4
-                    for tb_y0, tb_y1 in ((t.bbox[1], t.bbox[3]) for t in detected_tables)
-                )
-                if not in_tbl:
-                    h_rules_y.append(rcy)
+                # Step 3: 2-Column Borderless Header Detection (top 25% cluster, disjoint x, y overlap, max 2 cols/band)
+                top_candidates = sorted([ln for ln in lines if ln.y_center < 0.25 * work_h], key=lambda l: l.y0)
+                top_lines: list[_TextLine] = []
+                for ln in top_candidates:
+                    if top_lines and (ln.y0 - max(t.y1 for t in top_lines)) > 1.15 * med_h:
+                        break
+                    top_lines.append(ln)
+                has_multi_col_row = any(line_band_splits.get(id(ln), 1) >= 3 for ln in top_lines)
+                left_hdr = sorted([ln for ln in top_lines if ln.x_center < 0.45 * work_w], key=lambda l: l.y_center)
+                right_hdr = sorted([ln for ln in top_lines if ln.x_center > 0.42 * work_w], key=lambda l: l.y_center)
+                header_used: set[int] = set()
 
-        contours, _ = cv2.findContours(bin_inv, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        for cnt in contours:
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            if bw >= max(50, int(work_w * 0.08)) and bw <= int(work_w * 0.75) and int(med_h * 0.9) <= bh <= int(med_h * 4.2):
-                in_tbl = any(
-                    tb_x0 - 6 <= bx and bx + bw <= tb_x1 + 6 and tb_y0 - 6 <= by and by + bh <= tb_y1 + 6
-                    for tb_x0, tb_y0, tb_x1, tb_y1 in (t.bbox for t in detected_tables)
-                )
-                if in_tbl:
-                    continue
-                # Verify all 4 edges have dark border pixels (true closed box, not underline)
-                top_d = np.mean(bin_inv[by : min(work_h, by + 3), bx : bx + bw] > 0)
-                bot_d = np.mean(bin_inv[max(0, by + bh - 3) : by + bh, bx : bx + bw] > 0)
-                lft_d = np.mean(bin_inv[by : by + bh, bx : min(work_w, bx + 3)] > 0)
-                rgt_d = np.mean(bin_inv[by : by + bh, max(0, bx + bw - 3) : bx + bw] > 0)
-                if top_d > 0.55 and bot_d > 0.55 and lft_d > 0.55 and rgt_d > 0.55:
-                    box_rects.append((bx, by, bx + bw, by + bh))
+                if not has_multi_col_row and left_hdr and right_hdr:
+                    disjoint_x = max(ln.x1 for ln in left_hdr) < min(ln.x0 for ln in right_hdr)
+                    has_y_overlap = any(
+                        abs(l_ln.y_center - r_ln.y_center) < 0.8 * med_h
+                        for l_ln in left_hdr
+                        for r_ln in right_hdr
+                    )
+                    if disjoint_x and has_y_overlap:
+                        mid_x = (max(ln.x1 for ln in left_hdr) + min(ln.x0 for ln in right_hdr)) / 2.0
+                        left_pct = round(max(25.0, min(55.0, mid_x / work_w * 100.0)), 1)
+                        right_paragraphs: list[ParagraphBlock] = []
+                        for ln in right_hdr:
+                            p = _make_paragraph(ln, body_bold_med, left_margin, work_w, gray, force_align="center")
+                            # Vietnamese official document right-header date line (ngày... tháng... năm...) is italic
+                            if re.search(r"ngày.*tháng.*năm", ln.text, flags=re.IGNORECASE):
+                                for run in p.runs:
+                                    run.italic = True
+                                    run.bold = False
+                            right_paragraphs.append(p)
+                        hdr_block = HeaderColumnsBlock(
+                            left_width_pct=left_pct,
+                            left_lines=[
+                                _make_paragraph(ln, body_bold_med, left_margin, work_w, gray, force_align="center")
+                                for ln in left_hdr
+                            ],
+                            right_lines=right_paragraphs,
+                        )
+                        positioned_blocks.append((float(min(ln.y0 for ln in left_hdr + right_hdr)), hdr_block))
+                        for ln in left_hdr + right_hdr:
+                            header_used.add(id(ln))
 
-        def _in_box(lx0: int, ly0: int, lx1: int, ly1: int) -> bool:
-            cx, cy = (lx0 + lx1) / 2.0, (ly0 + ly1) / 2.0
-            return any(bx0 <= cx <= bx1 and by0 <= cy <= by1 for bx0, by0, bx1, by1 in box_rects)
+                # Step 3b: Detect horizontal divider rules & closed rectangular text boxes (outside detected tables)
+                h_rules_y: list[float] = []
+                box_rects: list[tuple[int, int, int, int]] = []
+                _, bin_inv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+                h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, int(work_w * 0.16)), 1))
+                h_mask = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kern)
+                num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(h_mask)
+                for lbl in range(1, num_lbl):
+                    rx, ry, rw, rh, _ = stats[lbl]
+                    if rw >= int(work_w * 0.15) and rh <= int(10 * scale):
+                        rcy = ry + rh / 2.0
+                        in_tbl = any(
+                            tb_y0 - 4 <= rcy <= tb_y1 + 4
+                            for tb_y0, tb_y1 in ((t.bbox[1], t.bbox[3]) for t in detected_tables)
+                        )
+                        if not in_tbl:
+                            h_rules_y.append(rcy)
 
-        # Step 4: Detect contiguous 2-column borderless blocks in body (e.g. Author | Chapter lists)
-        body_lines = [ln for ln in lines if id(ln) not in header_used]
-        body_bands = [b for b in bands if float(np.mean([(x[1] + x[3]) / 2.0 for x in b])) >= 0.25 * work_h]
-        two_col_band_y: set[int] = set()
-        two_col_rows: list[tuple[float, str, str, float, bool]] = []
-        for band in body_bands:
-            band.sort(key=lambda b: b[0])
-            if len(band) < 2:
-                continue
-            splits_b: list[list[tuple[int, int, int, int]]] = [[band[0]]]
-            for b in band[1:]:
-                if b[0] - splits_b[-1][-1][2] > 0.055 * work_w:
-                    splits_b.append([b])
-                else:
-                    splits_b[-1].append(b)
-            if len(splits_b) == 2:
-                l_seg, r_seg = splits_b[0], splits_b[1]
-                l_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in l_seg))
-                r_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in r_seg))
-                if l_txt and r_txt:
-                    by0 = min(b[1] for b in band)
-                    lx0_s, ly0_s = min(b[0] for b in l_seg), min(b[1] for b in l_seg)
-                    lx1_s, ly1_s = max(b[2] for b in l_seg), max(b[3] for b in l_seg)
-                    mid = (lx1_s + r_seg[0][0]) / 2.0
-                    two_col_rows.append((float(by0), l_txt, r_txt, mid, _in_box(lx0_s, ly0_s, lx1_s, ly1_s)))
-                    two_col_band_y.add(by0)
+                contours, _ = cv2.findContours(bin_inv, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+                for cnt in contours:
+                    bx, by, bw, bh = cv2.boundingRect(cnt)
+                    if bw >= max(50, int(work_w * 0.08)) and bw <= int(work_w * 0.75) and int(med_h * 0.9) <= bh <= int(med_h * 4.2):
+                        in_tbl = any(
+                            tb_x0 - 6 <= bx and bx + bw <= tb_x1 + 6 and tb_y0 - 6 <= by and by + bh <= tb_y1 + 6
+                            for tb_x0, tb_y0, tb_x1, tb_y1 in (t.bbox for t in detected_tables)
+                        )
+                        if in_tbl:
+                            continue
+                        # Verify all 4 edges have dark border pixels (true closed box, not underline)
+                        top_d = np.mean(bin_inv[by : min(work_h, by + 3), bx : bx + bw] > 0)
+                        bot_d = np.mean(bin_inv[max(0, by + bh - 3) : by + bh, bx : bx + bw] > 0)
+                        lft_d = np.mean(bin_inv[by : by + bh, bx : min(work_w, bx + 3)] > 0)
+                        rgt_d = np.mean(bin_inv[by : by + bh, max(0, bx + bw - 3) : bx + bw] > 0)
+                        if top_d > 0.55 and bot_d > 0.55 and lft_d > 0.55 and rgt_d > 0.55:
+                            box_rects.append((bx, by, bx + bw, by + bh))
 
-        if len(two_col_rows) >= 2:
-            avg_mid = float(np.mean([r[3] for r in two_col_rows]))
-            left_pct_b = round(max(30.0, min(70.0, avg_mid / work_w * 100.0)), 1)
-            positioned_blocks.append((
-                two_col_rows[0][0],
-                HeaderColumnsBlock(
-                    left_width_pct=left_pct_b,
-                    left_lines=[
-                        ParagraphBlock(align="left", space_after_pt=4.0, box_border=r[4], runs=[TextRun(text=r[1], bold=False, size_pt=12.0)])
-                        for r in two_col_rows
-                    ],
-                    right_lines=[
-                        ParagraphBlock(align="left", space_after_pt=4.0, runs=[TextRun(text=r[2], bold=False, size_pt=12.0)])
-                        for r in two_col_rows
-                    ],
-                ),
-            ))
-            body_lines = [ln for ln in body_lines if ln.y0 not in two_col_band_y]
+                def _in_box(lx0: int, ly0: int, lx1: int, ly1: int) -> bool:
+                    cx, cy = (lx0 + lx1) / 2.0, (ly0 + ly1) / 2.0
+                    return any(bx0 <= cx <= bx1 and by0 <= cy <= by1 for bx0, by0, bx1, by1 in box_rects)
 
-        right_edge = max((ln.x1 for ln in body_lines), default=0)
-        text_span = max(1.0, float(right_edge) - left_margin)
-        table_ys = [float(pos) for pos, blk in positioned_blocks if isinstance(blk, TableBlock)]
+                # Step 4: Detect contiguous 2-column borderless blocks in body (e.g. Author | Chapter lists)
+                body_lines = [ln for ln in lines if id(ln) not in header_used]
+                body_bands = [b for b in bands if float(np.mean([(x[1] + x[3]) / 2.0 for x in b])) >= 0.25 * work_h]
+                two_col_band_y: set[int] = set()
+                two_col_rows: list[tuple[float, str, str, float, bool]] = []
+                for band in body_bands:
+                    band.sort(key=lambda b: b[0])
+                    if len(band) < 2:
+                        continue
+                    splits_b: list[list[tuple[int, int, int, int]]] = [[band[0]]]
+                    for b in band[1:]:
+                        if b[0] - splits_b[-1][-1][2] > 0.055 * work_w:
+                            splits_b.append([b])
+                        else:
+                            splits_b[-1].append(b)
+                    if len(splits_b) == 2:
+                        l_seg, r_seg = splits_b[0], splits_b[1]
+                        l_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in l_seg))
+                        r_txt = _clean_viet_text(" ".join(_recognize_with_internal_dots(work_rgb, gray, *bx, scale)[0] for bx in r_seg))
+                        if l_txt and r_txt:
+                            by0 = min(b[1] for b in band)
+                            lx0_s, ly0_s = min(b[0] for b in l_seg), min(b[1] for b in l_seg)
+                            lx1_s, ly1_s = max(b[2] for b in l_seg), max(b[3] for b in l_seg)
+                            mid = (lx1_s + r_seg[0][0]) / 2.0
+                            two_col_rows.append((float(by0), l_txt, r_txt, mid, _in_box(lx0_s, ly0_s, lx1_s, ly1_s)))
+                            two_col_band_y.add(by0)
 
-        prev_ln: _TextLine | None = None
-        prev_first_x0: float = 0.0
-        prev_p_entry: tuple[float, ParagraphBlock] | None = None
-        for ln in body_lines:
-            p_block = _make_paragraph(ln, body_bold_med, left_margin, work_w, gray)
-            if _in_box(ln.x0, ln.y0, ln.x1, ln.y1):
-                p_block.box_border = True
-            elif any(0 <= (ry - ln.y1) <= 1.6 * med_h for ry in h_rules_y):
-                p_block.bottom_border = True
+                if len(two_col_rows) >= 2:
+                    avg_mid = float(np.mean([r[3] for r in two_col_rows]))
+                    left_pct_b = round(max(30.0, min(70.0, avg_mid / work_w * 100.0)), 1)
+                    positioned_blocks.append((
+                        two_col_rows[0][0],
+                        HeaderColumnsBlock(
+                            left_width_pct=left_pct_b,
+                            left_lines=[
+                                ParagraphBlock(align="left", space_after_pt=4.0, box_border=r[4], runs=[TextRun(text=r[1], bold=False, size_pt=12.0)])
+                                for r in two_col_rows
+                            ],
+                            right_lines=[
+                                ParagraphBlock(align="left", space_after_pt=4.0, runs=[TextRun(text=r[2], bold=False, size_pt=12.0)])
+                                for r in two_col_rows
+                            ],
+                        ),
+                    ))
+                    body_lines = [ln for ln in body_lines if ln.y0 not in two_col_band_y]
 
-            is_footer_line = ln.y_center > 0.85 * work_h and len(ln.text.strip()) <= 24
-            if is_footer_line:
-                p_block.is_footer = True
-                p_block.space_before_pt = 18.0
-                if ln.x0 < 0.25 * work_w and ln.x1 < 0.45 * work_w:
-                    p_block.align = "left"
-                elif ln.x1 > 0.72 * work_w:
-                    p_block.align = "right"
-                else:
-                    p_block.align = "center"
+                right_edge = max((ln.x1 for ln in body_lines), default=0)
+                text_span = max(1.0, float(right_edge) - left_margin)
+                table_ys = [float(pos) for pos, blk in positioned_blocks if isinstance(blk, TableBlock)]
 
-            can_merge = False
-            if prev_ln is not None and prev_p_entry is not None and not is_footer_line and not p_block.bottom_border and not p_block.box_border:
-                prev_p = prev_p_entry[1]
-                has_table_between = any(prev_ln.y0 < ty < ln.y0 for ty in table_ys)
-                prev_txt = "".join(r.text for r in prev_p.runs).rstrip()
-                cur_txt = "".join(r.text for r in p_block.runs).lstrip()
-                dy = float(ln.y0 - prev_ln.y1)
-                same_style = (
-                    len(prev_p.runs) == 1
-                    and len(p_block.runs) == 1
-                    and prev_p.runs[0].bold == p_block.runs[0].bold
-                    and prev_p.runs[0].italic == p_block.runs[0].italic
-                )
-                prev_is_indented_start = left_margin + 0.018 * work_w <= prev_first_x0 <= left_margin + 0.16 * work_w
-                prev_near_left = prev_first_x0 <= left_margin + 0.04 * work_w or prev_is_indented_start
-                can_merge = (
-                    not has_table_between
-                    and not prev_p.box_border
-                    and not prev_p.is_footer
-                    and prev_near_left
-                    and not _is_all_caps(prev_txt)
-                    and p_block.align == "left"
-                    and same_style
-                    and text_span >= 0.45 * work_w
-                    and prev_ln.x1 >= right_edge - 0.16 * text_span
-                    and 0.0 <= dy <= 1.25 * med_h
-                    and ln.x0 <= left_margin + 0.04 * work_w
-                    and "..." not in prev_txt
-                    and "..." not in cur_txt
-                    and not prev_txt.endswith(":")
-                    and not re.match(r"^(\d+[\.\)]|[-\•\*]|Chương|Điều|Phần|Khoản)\b", cur_txt)
-                )
-            if can_merge and prev_p_entry is not None:
-                cur_txt = "".join(r.text for r in p_block.runs).lstrip()
-                prev_p_entry[1].runs[0].text = prev_p_entry[1].runs[0].text.rstrip() + " " + cur_txt
-                prev_p_entry[1].align = "justify"
-                if prev_first_x0 >= left_margin + 0.018 * work_w:
-                    prev_p_entry[1].first_line_indent_pt = 18.0
-                prev_ln = ln
-                continue
+                prev_ln: _TextLine | None = None
+                prev_first_x0: float = 0.0
+                prev_p_entry: tuple[float, ParagraphBlock] | None = None
+                for ln in body_lines:
+                    p_block = _make_paragraph(ln, body_bold_med, left_margin, work_w, gray)
+                    if _in_box(ln.x0, ln.y0, ln.x1, ln.y1):
+                        p_block.box_border = True
+                    elif any(0 <= (ry - ln.y1) <= 1.6 * med_h for ry in h_rules_y):
+                        p_block.bottom_border = True
 
-            if prev_ln is not None and not is_footer_line:
-                dy_gap = float(ln.y0 - prev_ln.y1)
-                if dy_gap > 1.3 * med_h:
-                    p_block.space_before_pt = round(min(48.0, (dy_gap / max(1.0, med_h)) * 7.5), 1)
+                    is_footer_line = ln.y_center > 0.85 * work_h and len(ln.text.strip()) <= 24
+                    if is_footer_line:
+                        p_block.is_footer = True
+                        p_block.space_before_pt = 18.0
+                        if ln.x0 < 0.25 * work_w and ln.x1 < 0.45 * work_w:
+                            p_block.align = "left"
+                        elif ln.x1 > 0.72 * work_w:
+                            p_block.align = "right"
+                        else:
+                            p_block.align = "center"
 
-            positioned_blocks.append((float(ln.y0), p_block))
-            prev_ln = ln
-            prev_first_x0 = float(ln.x0)
-            prev_p_entry = (float(ln.y0), p_block)
+                    can_merge = False
+                    if prev_ln is not None and prev_p_entry is not None and not is_footer_line and not p_block.bottom_border and not p_block.box_border:
+                        prev_p = prev_p_entry[1]
+                        has_table_between = any(prev_ln.y0 < ty < ln.y0 for ty in table_ys)
+                        prev_txt = "".join(r.text for r in prev_p.runs).rstrip()
+                        cur_txt = "".join(r.text for r in p_block.runs).lstrip()
+                        dy = float(ln.y0 - prev_ln.y1)
+                        same_style = (
+                            len(prev_p.runs) == 1
+                            and len(p_block.runs) == 1
+                            and prev_p.runs[0].bold == p_block.runs[0].bold
+                            and prev_p.runs[0].italic == p_block.runs[0].italic
+                        )
+                        prev_is_indented_start = left_margin + 0.018 * work_w <= prev_first_x0 <= left_margin + 0.16 * work_w
+                        prev_near_left = prev_first_x0 <= left_margin + 0.04 * work_w or prev_is_indented_start
+                        can_merge = (
+                            not has_table_between
+                            and not prev_p.box_border
+                            and not prev_p.is_footer
+                            and prev_near_left
+                            and not _is_all_caps(prev_txt)
+                            and p_block.align == "left"
+                            and same_style
+                            and text_span >= 0.45 * work_w
+                            and prev_ln.x1 >= right_edge - 0.16 * text_span
+                            and 0.0 <= dy <= 1.25 * med_h
+                            and ln.x0 <= left_margin + 0.04 * work_w
+                            and "..." not in prev_txt
+                            and "..." not in cur_txt
+                            and not prev_txt.endswith(":")
+                            and not re.match(r"^(\d+[\.\)]|[-\•\*]|Chương|Điều|Phần|Khoản)\b", cur_txt)
+                        )
+                    if can_merge and prev_p_entry is not None:
+                        cur_txt = "".join(r.text for r in p_block.runs).lstrip()
+                        prev_p_entry[1].runs[0].text = prev_p_entry[1].runs[0].text.rstrip() + " " + cur_txt
+                        prev_p_entry[1].align = "justify"
+                        if prev_first_x0 >= left_margin + 0.018 * work_w:
+                            prev_p_entry[1].first_line_indent_pt = 18.0
+                        prev_ln = ln
+                        continue
+
+                    if prev_ln is not None and not is_footer_line:
+                        dy_gap = float(ln.y0 - prev_ln.y1)
+                        if dy_gap > 1.3 * med_h:
+                            p_block.space_before_pt = round(min(48.0, (dy_gap / max(1.0, med_h)) * 7.5), 1)
+
+                    positioned_blocks.append((float(ln.y0), p_block))
+                    prev_ln = ln
+                    prev_first_x0 = float(ln.x0)
+                    prev_p_entry = (float(ln.y0), p_block)
+        finally:
+            if low_ram:
+                _release_rec_engines()
+                gc.collect()
+                _malloc_trim()
+
+        del work_rgb, gray, pil_img, orig_rgb
 
     positioned_blocks.sort(key=lambda item: item[0])
-    if _is_low_ram():
+    if low_ram:
         gc.collect()
+        _malloc_trim()
     return DocumentPage(
         page_number=page_num,
         orientation="landscape" if is_landscape else "portrait",

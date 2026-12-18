@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import hmac
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -35,6 +38,45 @@ if ENV_FILE.exists():
             _k, _v = _line.split("=", 1)
             os.environ.setdefault(_k.strip(), _v.strip())
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".pdf"}
+_OCR_JOB_SEM = threading.Semaphore(1)
+
+
+def _is_low_ram() -> bool:
+    return os.getenv("LOW_RAM_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _cleanup_temp(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        gc.collect()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def _save_upload_to_temp(file: UploadFile, suffix: str) -> Path:
+    fd, tmp_name = tempfile.mkstemp(prefix="vietocr_", suffix=suffix or ".bin")
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                total += len(chunk)
+    except Exception:
+        _cleanup_temp(tmp_path)
+        raise
+    finally:
+        await file.close()
+    if total == 0:
+        _cleanup_temp(tmp_path)
+        raise HTTPException(status_code=400, detail="File rỗng, vui lòng chọn file hợp lệ.")
+    return tmp_path
 
 
 @asynccontextmanager
@@ -407,11 +449,16 @@ async def payment_webhook(
 @app.post("/api/preview-pdf")
 async def preview_pdf(file: UploadFile = File(...)):
     import base64
-    raw_bytes = await file.read()
+    ext = Path(file.filename or "doc.pdf").suffix.lower() or ".pdf"
+    tmp_path = await _save_upload_to_temp(file, ext)
     try:
-        pngs = await run_in_threadpool(pdf_bytes_to_page_pngs, raw_bytes, 130, 10)
+        dpi = 100 if _is_low_ram() else 130
+        max_p = 6 if _is_low_ram() else 10
+        pngs = await run_in_threadpool(pdf_bytes_to_page_pngs, None, dpi, max_p, None, None, tmp_path)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"PDF không hợp lệ: {exc}") from exc
+    finally:
+        _cleanup_temp(tmp_path)
     return {
         "page_count": len(pngs),
         "pages": [f"data:image/png;base64,{base64.b64encode(p).decode('ascii')}" for _, p in pngs],
@@ -441,16 +488,16 @@ async def convert_document(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Định dạng chưa hỗ trợ: {ext}. Hỗ trợ PDF, PNG, JPG, WEBP.")
 
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="File rỗng, vui lòng chọn file hợp lệ.")
-
+    tmp_path = await _save_upload_to_temp(file, ext)
     try:
-        ir = await run_in_threadpool(
-            process_document, raw_bytes, filename, api_key=gemini_api_key, page_from=page_from, page_to=page_to
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"File ảnh hoặc PDF không hợp lệ: {exc}") from exc
+        try:
+            ir = await run_in_threadpool(
+                process_document, None, filename, gemini_api_key, "gemini-2.5-flash", page_from, page_to, tmp_path
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"File ảnh hoặc PDF không hợp lệ: {exc}") from exc
+    finally:
+        _cleanup_temp(tmp_path)
     has_content = any(len(p.blocks) > 0 for p in ir.pages)
     if not has_content:
         raise HTTPException(
@@ -489,13 +536,22 @@ ACTIVE_TASKS_LOCK = threading.Lock()
 
 def _prune_old_tasks() -> None:
     now = time.monotonic()
+    low_ram = _is_low_ram()
+    max_age = 180 if low_ram else 1800
     with ACTIVE_TASKS_LOCK:
         stale = [
             tid for tid, t in ACTIVE_TASKS.items()
-            if t["status"] != "running" and (now - t["updated_at"]) > 1800
+            if t["status"] != "running" and (now - t["updated_at"]) > max_age
         ]
         for tid in stale:
             del ACTIVE_TASKS[tid]
+        if low_ram:
+            finished = sorted(
+                ((t["updated_at"], tid) for tid, t in ACTIVE_TASKS.items() if t["status"] != "running"),
+                reverse=True,
+            )
+            for _, tid in finished[5:]:
+                del ACTIVE_TASKS[tid]
 
 
 def _run_conversion_task(
@@ -503,7 +559,7 @@ def _run_conversion_task(
     account_id: str,
     ip_key: str,
     initial_credits: int,
-    raw_bytes: bytes,
+    tmp_path: Path,
     filename: str,
     gemini_api_key: str | None,
     page_from: int | None,
@@ -546,36 +602,39 @@ def _run_conversion_task(
     try:
         if _check_control():
             return
-        for pg, pg_engine, warn in iter_document_pages(
-            raw_bytes,
-            filename,
-            api_key=gemini_api_key,
-            page_from=page_from,
-            page_to=page_to,
-            on_page_stage=on_stage,
-        ):
-            if _check_control():
-                return
-            pages.append(pg)
-            if pg_engine == "pdf-native":
-                engine_used = "pdf-native"
-            elif pg_engine == "local-vietocr-fallback":
-                engine_used = "local-vietocr-fallback"
-            elif engine_used != "local-vietocr-fallback":
-                engine_used = pg_engine
-            if warn:
-                warnings.append(warn)
-            with ACTIVE_TASKS_LOCK:
-                t = ACTIVE_TASKS.get(task_id)
-                if t:
-                    t["completed_pages"].append(pg.model_dump())
-                    t["engine_used"] = engine_used
-                    if warn:
-                        t["warnings"].append(warn)
-                    t["current_page_pct"] = 100
-                    t["updated_at"] = time.monotonic()
-            if _check_control():
-                return
+        sem_ctx = _OCR_JOB_SEM if _is_low_ram() else contextlib.nullcontext()
+        with sem_ctx:
+            for pg, pg_engine, warn in iter_document_pages(
+                None,
+                filename,
+                api_key=gemini_api_key,
+                page_from=page_from,
+                page_to=page_to,
+                on_page_stage=on_stage,
+                file_path=tmp_path,
+            ):
+                if _check_control():
+                    return
+                pages.append(pg)
+                if pg_engine == "pdf-native":
+                    engine_used = "pdf-native"
+                elif pg_engine == "local-vietocr-fallback":
+                    engine_used = "local-vietocr-fallback"
+                elif engine_used != "local-vietocr-fallback":
+                    engine_used = pg_engine
+                if warn:
+                    warnings.append(warn)
+                with ACTIVE_TASKS_LOCK:
+                    t = ACTIVE_TASKS.get(task_id)
+                    if t:
+                        t["completed_pages"].append(pg.model_dump())
+                        t["engine_used"] = engine_used
+                        if warn:
+                            t["warnings"].append(warn)
+                        t["current_page_pct"] = 100
+                        t["updated_at"] = time.monotonic()
+                if _check_control():
+                    return
 
         has_content = any(len(p.blocks) > 0 for p in pages)
         if not has_content:
@@ -619,6 +678,8 @@ def _run_conversion_task(
                 t["error"] = f"Chuyển đổi thất bại: {exc}"
                 t["finished_at"] = time.monotonic()
                 t["updated_at"] = t["finished_at"]
+    finally:
+        _cleanup_temp(tmp_path)
 
 
 @app.post("/api/convert/start")
@@ -645,22 +706,23 @@ async def start_convert_job(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Định dạng chưa hỗ trợ: {ext}. Hỗ trợ PDF, PNG, JPG, WEBP.")
 
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="File rỗng, vui lòng chọn file hợp lệ.")
-
+    tmp_path = await _save_upload_to_temp(file, ext)
     try:
-        pages_meta = await run_in_threadpool(
-            inspect_document_pages, raw_bytes, filename, page_from=page_from, page_to=page_to
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"File ảnh hoặc PDF không hợp lệ: {exc}") from exc
+        try:
+            pages_meta = await run_in_threadpool(
+                inspect_document_pages, None, filename, page_from, page_to, tmp_path
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"File ảnh hoặc PDF không hợp lệ: {exc}") from exc
 
-    if not acc.get("has_paid", 0) and len(pages_meta) > FREE_PAGE_LIMIT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Gói miễn phí giới hạn tối đa {FREE_PAGE_LIMIT} trang mỗi lần (hiện có {len(pages_meta)} trang). Vui lòng chọn khoảng ≤ {FREE_PAGE_LIMIT} trang hoặc đăng nhập mua gói.",
-        )
+        if not acc.get("has_paid", 0) and len(pages_meta) > FREE_PAGE_LIMIT:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Gói miễn phí giới hạn tối đa {FREE_PAGE_LIMIT} trang mỗi lần (hiện có {len(pages_meta)} trang). Vui lòng chọn khoảng ≤ {FREE_PAGE_LIMIT} trang hoặc đăng nhập mua gói.",
+            )
+    except Exception:
+        _cleanup_temp(tmp_path)
+        raise
 
     task_id = uuid.uuid4().hex[:14]
     now = time.monotonic()
@@ -686,22 +748,26 @@ async def start_convert_job(
             "updated_at": now,
         }
 
-    worker = threading.Thread(
-        target=_run_conversion_task,
-        args=(
-            task_id,
-            acc["account_id"],
-            ip_key,
-            acc["credits"],
-            raw_bytes,
-            filename,
-            gemini_api_key,
-            page_from,
-            page_to,
-        ),
-        daemon=True,
-    )
-    worker.start()
+    try:
+        worker = threading.Thread(
+            target=_run_conversion_task,
+            args=(
+                task_id,
+                acc["account_id"],
+                ip_key,
+                acc["credits"],
+                tmp_path,
+                filename,
+                gemini_api_key,
+                page_from,
+                page_to,
+            ),
+            daemon=True,
+        )
+        worker.start()
+    except Exception:
+        _cleanup_temp(tmp_path)
+        raise
 
     return {
         "task_id": task_id,
@@ -839,6 +905,11 @@ def favicon():
         'font-size="14" font-weight="700" fill="#FFFFFF">VO</text></svg>'
     )
     return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.head("/", include_in_schema=False)
+def head_index():
+    return Response(status_code=200)
 
 
 @app.get("/")

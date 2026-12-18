@@ -10,7 +10,7 @@ import numpy as np
 import pymupdf as fitz
 from PIL import Image, ImageOps
 
-from .offline_ocr import _detect_two_column_gutter, _rgb_to_png_bytes, extract_page_offline
+from .offline_ocr import _detect_two_column_gutter, _malloc_trim, _rgb_to_png_bytes, extract_page_offline
 from .schema import (
     ColumnsBlock,
     DocumentIR,
@@ -42,20 +42,31 @@ def _resolve_page_range(total_pages: int, page_from: int | None, page_to: int | 
     return start, end
 
 
+def _open_pdf(pdf_bytes: bytes | None, file_path: str | Path | None = None):
+    if file_path is not None:
+        try:
+            return fitz.open(str(file_path))
+        except Exception as exc:
+            gc.collect()
+            raise ValueError(f"INVALID_PDF: {exc}") from exc
+    if not pdf_bytes:
+        raise ValueError("INVALID_PDF: Empty PDF payload")
+    try:
+        return fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise ValueError(f"INVALID_PDF: {exc}") from exc
+
+
 def pdf_bytes_to_page_pngs(
-    pdf_bytes: bytes,
+    pdf_bytes: bytes | None = None,
     dpi: int = 180,
     max_pages: int | None = None,
     page_from: int | None = None,
     page_to: int | None = None,
+    file_path: str | Path | None = None,
 ) -> list[tuple[int, bytes]]:
     """Render selected PDF pages into (1-based page_num, PNG bytes) using PyMuPDF."""
-    if not pdf_bytes:
-        raise ValueError("INVALID_PDF: Empty PDF payload")
-    try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except Exception as exc:
-        raise ValueError(f"INVALID_PDF: {exc}") from exc
+    doc = _open_pdf(pdf_bytes, file_path)
     images: list[tuple[int, bytes]] = []
     zoom = dpi / 72.0
     mat = fitz.Matrix(zoom, zoom)
@@ -66,6 +77,7 @@ def pdf_bytes_to_page_pngs(
                 break
             pix = doc[pno - 1].get_pixmap(matrix=mat, alpha=False)
             images.append((pno, pix.tobytes("png")))
+            del pix
     finally:
         doc.close()
     if not images:
@@ -129,43 +141,43 @@ def _line_to_runs(line: dict, bold_rects: list[fitz.Rect]) -> list[TextRun]:
 
 
 def _extract_native_pdf_pages(
-    pdf_bytes: bytes,
+    pdf_bytes: bytes | None = None,
     max_pages: int | None = None,
     page_from: int | None = None,
     page_to: int | None = None,
+    file_path: str | Path | None = None,
 ) -> list[DocumentPage] | None:
     """If PDF has selectable text/tables, extract cleanly with PyMuPDF preserving layout, bold outlines, and rules."""
-    if not pdf_bytes:
-        raise ValueError("INVALID_PDF: Empty PDF payload")
+    doc = _open_pdf(pdf_bytes, file_path)
     try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except Exception as exc:
-        raise ValueError(f"INVALID_PDF: {exc}") from exc
-    if page_from is not None or page_to is not None:
-        start, end = _resolve_page_range(len(doc), page_from, page_to)
-        start_idx, end_idx = start - 1, end
-    else:
-        start_idx = 0
-        end_idx = len(doc) if max_pages is None else min(len(doc), max_pages)
+        if page_from is not None or page_to is not None:
+            start, end = _resolve_page_range(len(doc), page_from, page_to)
+            start_idx, end_idx = start - 1, end
+        else:
+            start_idx = 0
+            end_idx = len(doc) if max_pages is None else min(len(doc), max_pages)
 
-    total_chars = sum(len(doc[i].get_text("text").strip()) for i in range(start_idx, end_idx))
-    if total_chars < 30:
+        total_chars = sum(len(doc[i].get_text("text").strip()) for i in range(start_idx, end_idx))
+        if total_chars < 30:
+            doc.close()
+            return None  # Scanned PDF -> use image OCR
+
+        # Detect scanned PDFs with a hidden OCR text layer (e.g. full-page or 2-up spread JBIG2/raster images)
+        for i in range(start_idx, end_idx):
+            page = doc[i]
+            page_area = (page.rect.width or 595.0) * (page.rect.height or 842.0)
+            if page_area > 0:
+                img_area = 0.0
+                for img_info in page.get_images(full=True):
+                    rects = page.get_image_rects(int(img_info[0]))
+                    for r in rects:
+                        img_area += max(0.0, r.width) * max(0.0, r.height)
+                if img_area >= page_area * 0.65:
+                    doc.close()
+                    return None
+    except Exception:
         doc.close()
-        return None  # Scanned PDF -> use image OCR
-
-    # Detect scanned PDFs with a hidden OCR text layer (e.g. full-page or 2-up spread JBIG2/raster images)
-    for i in range(start_idx, end_idx):
-        page = doc[i]
-        page_area = (page.rect.width or 595.0) * (page.rect.height or 842.0)
-        if page_area > 0:
-            img_area = 0.0
-            for img_info in page.get_images(full=True):
-                rects = page.get_image_rects(int(img_info[0]))
-                for r in rects:
-                    img_area += max(0.0, r.width) * max(0.0, r.height)
-            if img_area >= page_area * 0.65:
-                doc.close()
-                return None
+        raise
 
     pages: list[DocumentPage] = []
     for i in range(start_idx, end_idx):
@@ -567,20 +579,16 @@ def _extract_page_smart(
 
 
 def inspect_document_pages(
-    file_bytes: bytes,
-    filename: str,
+    file_bytes: bytes | None = None,
+    filename: str = "",
     page_from: int | None = None,
     page_to: int | None = None,
+    file_path: str | Path | None = None,
 ) -> list[dict]:
     """Quickly inspect selected page numbers and orientations without running OCR."""
     ext = Path(filename).suffix.lower()
     if ext == ".pdf":
-        if not file_bytes:
-            raise ValueError("INVALID_PDF: Empty PDF payload")
-        try:
-            doc = fitz.open(stream=file_bytes, filetype="pdf")
-        except Exception as exc:
-            raise ValueError(f"INVALID_PDF: {exc}") from exc
+        doc = _open_pdf(file_bytes, file_path)
         try:
             start, end = _resolve_page_range(len(doc), page_from, page_to)
             meta: list[dict] = []
@@ -601,9 +609,17 @@ def inspect_document_pages(
         finally:
             doc.close()
 
-    png_bytes = normalize_image_to_png(file_bytes)
-    with Image.open(BytesIO(png_bytes)) as im:
-        w, h = im.size
+    if file_path is not None and not file_bytes:
+        try:
+            with Image.open(file_path) as raw_im:
+                raw_im = ImageOps.exif_transpose(raw_im)
+                w, h = raw_im.size
+        except Exception as exc:
+            raise ValueError(f"INVALID_IMAGE: {exc}") from exc
+    else:
+        png_bytes = normalize_image_to_png(file_bytes or b"")
+        with Image.open(BytesIO(png_bytes)) as im:
+            w, h = im.size
     is_land = w > h * 1.12
     return [
         {
@@ -616,34 +632,32 @@ def inspect_document_pages(
 
 
 def iter_document_pages(
-    file_bytes: bytes,
-    filename: str,
+    file_bytes: bytes | None = None,
+    filename: str = "",
     api_key: str | None = None,
     model: str = "gemini-2.5-flash",
     page_from: int | None = None,
     page_to: int | None = None,
     on_page_stage=None,
+    file_path: str | Path | None = None,
 ):
     """Yield (DocumentPage, engine_used, warning) one page at a time for streaming progress."""
     ext = Path(filename).suffix.lower()
     effective_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
 
     if ext == ".pdf" and not effective_key:
-        native_pages = _extract_native_pdf_pages(file_bytes, page_from=page_from, page_to=page_to)
+        native_pages = _extract_native_pdf_pages(
+            file_bytes, page_from=page_from, page_to=page_to, file_path=file_path
+        )
         if native_pages:
             for pg in native_pages:
                 yield pg, "pdf-native", None
             return
 
+    low_ram = os.getenv("LOW_RAM_MODE", "").strip().lower() in ("1", "true", "yes")
     if ext == ".pdf":
-        if not file_bytes:
-            raise ValueError("INVALID_PDF: Empty PDF payload")
-        try:
-            doc = fitz.open(stream=file_bytes, filetype="pdf")
-        except Exception as exc:
-            raise ValueError(f"INVALID_PDF: {exc}") from exc
-        low_ram = os.getenv("LOW_RAM_MODE", "").strip().lower() in ("1", "true", "yes")
-        zoom = (150 if low_ram else 180) / 72.0
+        doc = _open_pdf(file_bytes, file_path)
+        zoom = (140 if low_ram else 180) / 72.0
         mat = fitz.Matrix(zoom, zoom)
         try:
             start, end = _resolve_page_range(len(doc), page_from, page_to)
@@ -659,25 +673,33 @@ def iter_document_pages(
                 del png
                 if low_ram:
                     gc.collect()
+                    _malloc_trim()
         finally:
             doc.close()
         return
 
     if on_page_stage:
         on_page_stage(1, 25)
-    png = normalize_image_to_png(file_bytes)
+    raw_img = Path(file_path).read_bytes() if (file_bytes is None and file_path is not None) else (file_bytes or b"")
+    png = normalize_image_to_png(raw_img)
+    del raw_img
     if on_page_stage:
         on_page_stage(1, 50)
     yield _extract_page_smart(png, 1, effective_key, model, on_page_stage=on_page_stage)
+    del png
+    if low_ram:
+        gc.collect()
+        _malloc_trim()
 
 
 def process_document(
-    file_bytes: bytes,
-    filename: str,
+    file_bytes: bytes | None = None,
+    filename: str = "",
     api_key: str | None = None,
     model: str = "gemini-2.5-flash",
     page_from: int | None = None,
     page_to: int | None = None,
+    file_path: str | Path | None = None,
 ) -> DocumentIR:
     """Convert uploaded PDF or Image bytes into a structured DocumentIR."""
     pages: list[DocumentPage] = []
@@ -691,6 +713,7 @@ def process_document(
         model=model,
         page_from=page_from,
         page_to=page_to,
+        file_path=file_path,
     ):
         pages.append(pg)
         if pg_engine == "pdf-native":
