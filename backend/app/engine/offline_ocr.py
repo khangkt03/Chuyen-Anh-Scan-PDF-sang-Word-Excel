@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import gc
 import json
 import math
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -33,6 +35,10 @@ _ENGINE_LOCK = threading.Lock()
 _ENGINES: tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession, str] | None = None
 
 
+def _is_low_ram() -> bool:
+    return os.getenv("LOW_RAM_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession, str]:
     global _ENGINES
     if _ENGINES is not None:
@@ -48,6 +54,7 @@ def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession
         if not (enc_path.exists() and dec_path.exists() and vocab_path.exists()):
             raise RuntimeError(f"Missing VietOCR ONNX models in {VIETOCR_DIR}")
 
+        low_ram = _is_low_ram()
         det_engine = RapidOCR(
             params={
                 "Global.use_det": True,
@@ -55,7 +62,7 @@ def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession
                 "Global.use_rec": False,
                 "Global.log_level": "warning",
                 "Det.model_path": str(RAPID_DET_PATH),
-                "Det.limit_side_len": 1600,
+                "Det.limit_side_len": 1280 if low_ram else 1600,
                 "Det.limit_type": "max",
                 "Det.unclip_ratio": 1.8,
             }
@@ -63,6 +70,11 @@ def _get_engines() -> tuple[RapidOCR, ort.InferenceSession, ort.InferenceSession
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1
         so.inter_op_num_threads = 1
+        if low_ram:
+            so.enable_cpu_mem_arena = False
+            so.enable_mem_pattern = False
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         enc = ort.InferenceSession(str(enc_path), sess_options=so, providers=["CPUExecutionProvider"])
         dec = ort.InferenceSession(str(dec_path), sess_options=so, providers=["CPUExecutionProvider"])
         vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
@@ -830,7 +842,8 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
                 ],
             )
 
-    scale = 2.0 if orig_w < 1000 else 1.0
+    upscale_thresh = 850 if _is_low_ram() else 1000
+    scale = 2.0 if orig_w < upscale_thresh else 1.0
     work_rgb = (
         cv2.resize(orig_rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         if scale != 1.0
@@ -1211,6 +1224,8 @@ def extract_page_offline(png_bytes: bytes, page_num: int, _allow_split: bool = T
             prev_p_entry = (float(ln.y0), p_block)
 
     positioned_blocks.sort(key=lambda item: item[0])
+    if _is_low_ram():
+        gc.collect()
     return DocumentPage(
         page_number=page_num,
         orientation="landscape" if is_landscape else "portrait",

@@ -100,13 +100,37 @@ def _public_account_payload(acc: dict) -> dict:
     }
 
 
-def _vietqr_url(order_code: str, amount_vnd: int) -> str:
-    bank_id = os.getenv("VIETQR_BANK_ID", "MB")
-    account_no = os.getenv("VIETQR_ACCOUNT_NO", "0000000000")
-    account_name = os.getenv("VIETQR_ACCOUNT_NAME", "FORMATKEEP OCR")
+BANK_NAMES = {
+    "970422": "MB Bank (Quân Đội)",
+    "MB": "MB Bank (Quân Đội)",
+    "970436": "Vietcombank",
+    "VCB": "Vietcombank",
+    "970407": "Techcombank",
+    "TCB": "Techcombank",
+    "970415": "VietinBank",
+    "ICB": "VietinBank",
+    "970418": "BIDV",
+    "BIDV": "BIDV",
+    "970416": "ACB",
+    "ACB": "ACB",
+    "970432": "VPBank",
+    "VPB": "VPBank",
+}
+
+
+def _vietqr_url(
+    order_code: str,
+    amount_vnd: int,
+    template: str = "qr_only",
+    bank_id: str | None = None,
+    account_no: str | None = None,
+    account_name: str | None = None,
+) -> str:
+    b_id = (bank_id or os.getenv("VIETQR_BANK_ID", "MB")).strip()
+    acc_no = (account_no or os.getenv("VIETQR_ACCOUNT_NO", "0000000000")).strip()
+    acc_name = quote((account_name or os.getenv("VIETQR_ACCOUNT_NAME", "FORMATKEEP OCR")).strip())
     memo = quote(f"NAPXU {order_code}")
-    acc_name = quote(account_name)
-    return f"https://img.vietqr.io/image/{bank_id}-{account_no}-compact2.png?amount={amount_vnd}&addInfo={memo}&accountName={acc_name}"
+    return f"https://img.vietqr.io/image/{b_id}-{acc_no}-{template}.png?amount={amount_vnd}&addInfo={memo}&accountName={acc_name}"
 
 
 @app.get("/api/health")
@@ -230,6 +254,7 @@ def _create_payos_payment_link(order: dict, base_url: str) -> dict | None:
             "Content-Type": "application/json",
             "x-client-id": cid,
             "x-api-key": api_key,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         },
         method="POST",
     )
@@ -242,6 +267,9 @@ def _create_payos_payment_link(order: dict, base_url: str) -> dict | None:
         "payos_order_code": payos_code,
         "checkout_url": pdata.get("checkoutUrl"),
         "qr_code": pdata.get("qrCode"),
+        "account_number": pdata.get("accountNumber"),
+        "account_name": pdata.get("accountName"),
+        "bin": pdata.get("bin"),
     }
 
 
@@ -254,7 +282,11 @@ def create_order(req: CreateOrderReq, request: Request, x_account_id: str | None
         order = db.create_order(acc["account_id"], req.package_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    qr_url = _vietqr_url(order["order_code"], order["amount_vnd"])
+    bank_code = os.getenv("VIETQR_BANK_ID", "MB").strip()
+    display_account_no = os.getenv("VIETQR_ACCOUNT_NO", "0000000000").strip()
+    display_account_name = os.getenv("VIETQR_ACCOUNT_NAME", "TRAN DUY KHANG").strip()
+    qr_url = _vietqr_url(order["order_code"], order["amount_vnd"], template="qr_only", bank_id=bank_code, account_no=display_account_no, account_name=display_account_name)
+    qr_download_url = _vietqr_url(order["order_code"], order["amount_vnd"], template="compact2", bank_id=bank_code, account_no=display_account_no, account_name=display_account_name)
     checkout_url = None
     payos_code = None
     try:
@@ -264,16 +296,29 @@ def create_order(req: CreateOrderReq, request: Request, x_account_id: str | None
             checkout_url = payos_info["checkout_url"]
             qr_code = payos_info["qr_code"]
             db.set_order_payos_info(order["order_code"], payos_code, checkout_url, qr_code)
-            if qr_code:
+            if payos_info.get("account_number"):
+                bank_code = str(payos_info.get("bin") or bank_code).strip()
+                display_account_no = str(payos_info["account_number"]).strip()
+                display_account_name = str(payos_info.get("account_name") or display_account_name).strip()
+                qr_url = _vietqr_url(order["order_code"], order["amount_vnd"], template="qr_only", bank_id=bank_code, account_no=display_account_no, account_name=display_account_name)
+                qr_download_url = _vietqr_url(order["order_code"], order["amount_vnd"], template="compact2", bank_id=bank_code, account_no=display_account_no, account_name=display_account_name)
+            elif qr_code:
                 qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=280x280&data={quote(qr_code)}"
+                qr_download_url = qr_url
     except Exception as exc:
         print(f"[PayOS] Fallback to VietQR.io ({type(exc).__name__}): {exc}")
     return {
         **order,
         "qr_url": qr_url,
+        "qr_download_url": qr_download_url,
         "checkout_url": checkout_url,
         "payos_order_code": payos_code,
+        "bank_id": bank_code,
+        "bank_name": BANK_NAMES.get(bank_code.upper(), bank_code),
+        "account_no": display_account_no,
+        "account_name": display_account_name,
         "transfer_memo": f"NAPXU {order['order_code']}",
+        "expires_in_sec": 900,
     }
 
 
@@ -783,6 +828,17 @@ def download_job(job_id: str, fmt: str, font: str | None = None, size: float | N
 
 if FRONTEND_DIR.exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIR), name="assets")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        '<rect width="32" height="32" rx="7" fill="#0F766E"/>'
+        '<text x="16" y="21" text-anchor="middle" font-family="Arial,sans-serif" '
+        'font-size="14" font-weight="700" fill="#FFFFFF">VO</text></svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml")
 
 
 @app.get("/")

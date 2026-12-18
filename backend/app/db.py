@@ -8,7 +8,7 @@ from pathlib import Path
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "ocr_saas.db"
 
 PACKAGES = {
-    "test_1k": {"id": "test_1k", "name": "Gói Trải Nghiệm 1K", "amount_vnd": 1000, "credits": 2, "badge": "Test 1K"},
+    "test_2k": {"id": "test_2k", "name": "Gói Trải Nghiệm 2K", "amount_vnd": 2000, "credits": 2, "badge": "Trải nghiệm 2K"},
     "starter": {"id": "starter", "name": "Gói Khởi Đầu", "amount_vnd": 20000, "credits": 25, "badge": "Dùng thử"},
     "pro": {"id": "pro", "name": "Gói Phổ Thông", "amount_vnd": 50000, "credits": 75, "badge": "Phổ biến"},
     "studio": {"id": "studio", "name": "Gói Văn Phòng", "amount_vnd": 100000, "credits": 200, "badge": "Tiết kiệm"},

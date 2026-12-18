@@ -408,3 +408,73 @@ def test_payos_hmac_and_sepay_apikey_webhook(tmp_path, monkeypatch):
         )
         assert r_sepay.status_code == 200
         assert client.get("/api/account").json()["credits"] == 103
+
+
+def test_payos_create_link_user_agent_and_2k_package(tmp_path, monkeypatch):
+    from app import main as app_main
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_payos_2k.db")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "")
+    monkeypatch.setenv("PAYOS_CLIENT_ID", "cid_test")
+    monkeypatch.setenv("PAYOS_API_KEY", "api_test")
+    monkeypatch.setenv("PAYOS_CHECKSUM_KEY", "chk_test")
+
+    captured = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            import json as _json
+            return _json.dumps({
+                "code": "00",
+                "desc": "success",
+                "data": {
+                    "bin": "970422",
+                    "accountNumber": "VQRQATEST9999",
+                    "accountName": "TRAN DUY KHANG",
+                    "checkoutUrl": "https://pay.payos.vn/web/mock123",
+                    "qrCode": "000201010212MOCK",
+                },
+            }).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=10):
+        captured["ua"] = req.get_header("User-agent")
+        return _FakeResp()
+
+    monkeypatch.setattr(app_main, "urlopen", _fake_urlopen)
+
+    with TestClient(app) as client:
+        client.get("/api/account")
+        client.post("/api/auth/google", json={"demo_email": "test2k@gmail.com", "demo_name": "Tester"})
+        res = client.post("/api/orders", json={"package_id": "test_2k"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["amount_vnd"] == 2000
+        assert data["credits_to_add"] == 2
+        assert "VQRQATEST9999" in data["qr_url"]
+        assert "-qr_only.png" in data["qr_url"]
+        assert "-compact2.png" in data["qr_download_url"]
+        assert data["bank_name"] == "MB Bank (Quân Đội)"
+        assert data["account_no"] == "VQRQATEST9999"
+        assert data["account_name"] == "TRAN DUY KHANG"
+        assert data["expires_in_sec"] == 900
+        assert data["checkout_url"] == "https://pay.payos.vn/web/mock123"
+        assert captured.get("ua", "").startswith("Mozilla/")
+
+
+def test_low_ram_mode_offline_ocr(monkeypatch):
+    from app.engine import offline_ocr
+    from app.engine.vision_ocr import process_document
+
+    monkeypatch.setenv("LOW_RAM_MODE", "1")
+    monkeypatch.setattr(offline_ocr, "_ENGINES", None)
+    sample = Path(__file__).resolve().parent.parent.parent / "Mẫu để test" / "mau-cong-van-giai-trinh-ho-so-xac-minh-hd-mua-ban-thuc-te.webp"
+    ir = process_document(sample.read_bytes(), sample.name, api_key=None)
+    assert len(ir.pages) == 1
+    assert any(b.type == "header_columns" for b in ir.pages[0].blocks)
+    monkeypatch.setattr(offline_ocr, "_ENGINES", None)

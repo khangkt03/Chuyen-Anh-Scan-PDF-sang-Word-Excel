@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
 from io import BytesIO
@@ -641,7 +642,8 @@ def iter_document_pages(
             doc = fitz.open(stream=file_bytes, filetype="pdf")
         except Exception as exc:
             raise ValueError(f"INVALID_PDF: {exc}") from exc
-        zoom = 180 / 72.0
+        low_ram = os.getenv("LOW_RAM_MODE", "").strip().lower() in ("1", "true", "yes")
+        zoom = (150 if low_ram else 180) / 72.0
         mat = fitz.Matrix(zoom, zoom)
         try:
             start, end = _resolve_page_range(len(doc), page_from, page_to)
@@ -654,6 +656,9 @@ def iter_document_pages(
                 if on_page_stage:
                     on_page_stage(pno, 45)
                 yield _extract_page_smart(png, pno, effective_key, model, on_page_stage=on_page_stage)
+                del png
+                if low_ram:
+                    gc.collect()
         finally:
             doc.close()
         return

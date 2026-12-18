@@ -7,10 +7,11 @@
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="software" />
   <title>VietOCR Studio — Trần Duy Khang | Chuyển Ảnh Scan &amp; PDF sang Word, Excel</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230F766E'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Arial,sans-serif' font-size='14' font-weight='700' fill='%23FFFFFF'%3EVO%3C/text%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/assets/style.css?v=20261217_7" />
+  <link rel="stylesheet" href="/assets/style.css?v=20261218_2" />
 </head>
 <body>
   <a class="skip-link" href="#mainContent">Chuyển đến nội dung chính</a>
@@ -18,9 +19,10 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="#top">
-        <div>
+        <span class="brand-mark" aria-hidden="true">VO</span>
+        <div class="brand-text">
           <div class="brand-name">VietOCR Studio</div>
-          <div class="brand-sub">Tác giả: Trần Duy Khang</div>
+          <div class="brand-sub">Trần Duy Khang</div>
         </div>
       </a>
 
@@ -30,18 +32,22 @@
       </nav>
 
       <div class="topbar-actions">
-        <button id="btnSettings" class="btn btn-ghost" type="button" title="Cấu hình Gemini Vision API Key">
+        <button id="btnSettings" class="btn btn-outline btn-topbar-engine" type="button" title="Cấu hình Gemini Vision API Key">
           <span id="engineDot" class="dot dot-amber" aria-hidden="true"></span>
-          <span id="engineLabel">Offline VietOCR (Tiếng Việt + Bảng)</span>
+          <span id="engineLabel">Offline VietOCR</span>
+          <svg class="engine-gear-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
         </button>
 
         <div class="credit-pill" id="creditPill">
-          <span class="credit-label" id="creditLabel">Lượt free:</span>
+          <span class="credit-label" id="creditLabel">Free (≤10 trang):</span>
           <strong id="creditCount">3</strong>
         </div>
 
         <div id="btnLoginWrap" class="topbar-google-wrap">
-          <div id="topbarGoogleBtn"></div>
+          <div id="topbarGoogleBtn" class="topbar-google-slot"></div>
           <button id="btnLogin" class="btn btn-google-pill" type="button">
             <svg class="google-g-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.85z"/>
@@ -60,24 +66,45 @@
           <button id="btnLogout" class="btn-logout" type="button" title="Đăng xuất">Đăng xuất</button>
         </div>
 
-        <button id="btnOpenTopup" class="btn btn-primary" type="button">
-          + Nạp Xu (VietQR)
+        <button id="btnOpenTopup" class="btn btn-primary btn-topup" type="button">
+          + Nạp Xu
         </button>
       </div>
     </div>
   </header>
 
   <main id="mainContent">
-    <!-- Hero Section -->
+    <!-- Hero Strip -->
     <section id="top" class="hero">
-      <div class="hero-inner">
-        <div class="hero-author">Tác giả: <strong>TRẦN DUY KHANG</strong></div>
-        <div class="hero-badge">Chuẩn tiếng Việt UTF-8 • Giữ nguyên Bảng gộp ô &amp; Tiêu đề 2 cột</div>
-        <h1>Chuyển Ảnh Scan &amp; PDF sang Word, Excel</h1>
-        <div class="hero-cta">
-          <a href="#studio" class="btn btn-primary btn-hero">Tải tài liệu lên ngay</a>
-          <button id="btnSampleCongVan" class="btn btn-outline btn-hero" type="button">Thử mẫu Công văn</button>
-          <button id="btnSampleKhaoSat" class="btn btn-outline btn-hero" type="button">Thử mẫu Phiếu khảo sát</button>
+      <div class="hero-grid">
+        <div class="hero-inner">
+          <div class="hero-meta-row">
+            <div class="hero-author">Tác giả: <strong>TRẦN DUY KHANG</strong></div>
+            <span class="hero-badge">Chuẩn tiếng Việt UTF-8 • Giữ nguyên Bảng gộp ô &amp; Tiêu đề 2 cột</span>
+          </div>
+          <h1>Chuyển Ảnh Scan &amp; PDF sang Word, Excel</h1>
+        </div>
+        <div class="hero-samples">
+          <span class="hero-samples-label">Thử nhanh với tài liệu mẫu</span>
+          <div class="hero-cta">
+            <button id="btnSampleCongVan" class="btn btn-primary btn-hero" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+                <line x1="16" y1="13" x2="8" y2="13"/>
+                <line x1="16" y1="17" x2="8" y2="17"/>
+              </svg>
+              <span>Thử mẫu Công văn</span>
+            </button>
+            <button id="btnSampleKhaoSat" class="btn btn-outline btn-hero" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2"/>
+                <line x1="3" y1="9" x2="21" y2="9"/>
+                <line x1="9" y1="21" x2="9" y2="9"/>
+              </svg>
+              <span>Thử mẫu Phiếu khảo sát</span>
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -90,32 +117,30 @@
         <!-- Left: Upload & Source Preview -->
         <div class="pane pane-source">
           <div class="pane-header">
-            <h2>1. Tài liệu gốc (Ảnh / PDF)</h2>
-            <div class="font-picker">
-              <select id="fontNameSelect" class="format-select format-select-sm" aria-label="Chọn kiểu chữ">
-                <option value="Times New Roman" selected>Times New Roman</option>
-                <option value="Arial">Arial</option>
-                <option value="Calibri">Calibri</option>
-                <option value="Tahoma">Tahoma</option>
-                <option value="Cambria">Cambria</option>
-              </select>
-              <select id="fontSizeSelect" class="format-select format-select-sm" aria-label="Chọn cỡ chữ">
-                <option value="auto" selected>Theo bản gốc</option>
-                <option value="11">11pt</option>
-                <option value="12">12pt</option>
-                <option value="13">13pt</option>
-                <option value="14">14pt</option>
-              </select>
-            </div>
+            <h2>1. Tài liệu gốc</h2>
+            <span class="pane-tag">PNG, JPG, WEBP, PDF</span>
+          </div>
+
+          <div class="pane-subbar" aria-hidden="true">
+            <span class="cap-chip">Bảng gộp ô</span>
+            <span class="cap-chip">Tiêu đề 2 cột</span>
+            <span class="cap-chip">Free: 3 lượt/ngày ≤10 trang</span>
           </div>
 
           <div id="dropzone" class="dropzone" aria-label="Vùng kéo thả tài liệu">
             <label class="sr-only" for="fileInput">Chọn tệp ảnh hoặc PDF để chuyển đổi</label>
             <input id="fileInput" class="sr-only" type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.tiff,.pdf" />
             <div id="dropEmpty" class="drop-empty">
-              <div class="drop-icon" aria-hidden="true">📄</div>
+              <div class="drop-icon" aria-hidden="true">
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <line x1="12" y1="18" x2="12" y2="12"/>
+                  <polyline points="9 15 12 12 15 15"/>
+                </svg>
+              </div>
               <p class="drop-title">Kéo thả ảnh chụp, file scan hoặc PDF vào đây</p>
-              <p class="drop-desc">Hoặc chọn 1 trong 2 nút "Thử mẫu" ở trên để xem kết quả ngay.</p>
+              <p class="drop-desc">Miễn phí 3 lượt/ngày (tối đa 10 trang PDF). Đăng nhập để xử lý không giới hạn trang.</p>
               <button id="btnChooseFile" class="btn btn-outline" type="button">Chọn file từ máy</button>
             </div>
             <div id="sourcePreviewWrap" class="source-preview-wrap hidden">
@@ -173,6 +198,27 @@
         <!-- Right: Live Reconstructed Preview & Download -->
         <div class="pane pane-output">
           <div class="pane-header">
+            <h2>2. Kết quả &amp; Xuất file</h2>
+            <div class="font-picker" title="Áp dụng cho bản xem trước Word và file tải về">
+              <span class="font-picker-label">Font Word:</span>
+              <select id="fontNameSelect" class="format-select format-select-sm" aria-label="Chọn kiểu chữ">
+                <option value="Times New Roman" selected>Times New Roman</option>
+                <option value="Arial">Arial</option>
+                <option value="Calibri">Calibri</option>
+                <option value="Tahoma">Tahoma</option>
+                <option value="Cambria">Cambria</option>
+              </select>
+              <select id="fontSizeSelect" class="format-select format-select-sm" aria-label="Chọn cỡ chữ">
+                <option value="auto" selected>Cỡ chữ: Theo bản gốc</option>
+                <option value="11">11pt</option>
+                <option value="12">12pt</option>
+                <option value="13">13pt</option>
+                <option value="14">14pt</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="output-toolbar">
             <div class="tab-bar" role="tablist" aria-label="Chế độ xem kết quả">
               <button id="tabBtnWord" class="tab-btn active" data-tab="word" type="button" role="tab" aria-selected="true" aria-controls="tabWord" tabindex="0">Xem trước Word</button>
               <button id="tabBtnExcel" class="tab-btn" data-tab="excel" type="button" role="tab" aria-selected="false" aria-controls="tabExcel" tabindex="-1">Bảng Excel</button>
@@ -195,14 +241,16 @@
 
           <div id="tabWord" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnWord" tabindex="0">
             <div id="outputEmpty" class="output-empty">
-              <p>Bản xem trước Word sẽ hiển thị tại đây sau khi chuyển đổi.</p>
+              <p class="empty-title">Bản xem trước Word hiển thị tại đây</p>
+              <p class="empty-sub">1. Chọn file hoặc bấm thử mẫu bên trái → 2. Nhấn <strong>Chuyển đổi</strong> → 3. Kiểm tra &amp; tải file <code>.docx</code>.</p>
             </div>
             <div id="docPreview" class="doc-preview hidden"></div>
           </div>
 
           <div id="tabExcel" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnExcel" tabindex="0" hidden>
             <div id="excelEmpty" class="output-empty">
-              <p>Các bảng biểu trích xuất được sẽ hiển thị tại đây dạng lưới Excel.</p>
+              <p class="empty-title">Bảng biểu trích xuất hiển thị tại đây</p>
+              <p class="empty-sub">Các bảng có ô gộp (rowspan/colspan) sẽ giữ nguyên cấu trúc khi tải về Excel (<code>.xlsx</code>).</p>
             </div>
             <div id="excelPreview" class="excel-preview hidden"></div>
           </div>
@@ -255,39 +303,114 @@
   </div>
 
   <!-- VietQR Topup Modal -->
-  <div id="modalTopup" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTopupTitle" hidden>
+  <div id="modalTopup" class="modal modal-sheet-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="modalTopupTitle" hidden>
     <div class="modal-card modal-topup">
-      <div class="modal-head">
-        <h2 id="modalTopupTitle">Nạp Xu chuyển đổi bằng VietQR</h2>
+      <div class="modal-head modal-topup-head">
+        <div class="modal-title-group">
+          <h2 id="modalTopupTitle">Nạp Xu tự động qua VietQR</h2>
+          <span class="payos-trust-badge">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <polyline points="9 12 11 14 15 10"/>
+            </svg>
+            <span>Bảo mật PayOS • Tự cộng lượt 24/7</span>
+          </span>
+        </div>
         <button class="btn-close" data-close="modalTopup" type="button" aria-label="Đóng hộp thoại">✕</button>
       </div>
-      <div id="packageGrid" class="hidden" aria-hidden="true"></div>
-      <label class="field-label" for="packageSelect">Chọn gói nạp Xu</label>
-      <select id="packageSelect" class="format-select" style="width: 100%; margin-bottom: 16px;"></select>
+
+      <div id="packagePills" class="qr-package-pills" role="radiogroup" aria-label="Chọn gói nạp Xu"></div>
+      <select id="packageSelect" class="sr-only" aria-hidden="true" tabindex="-1"></select>
 
       <div id="qrBox" class="qr-box hidden">
-        <div class="qr-frame">
-          <img id="qrImage" class="qr-img" alt="Mã VietQR thanh toán" />
-        </div>
-        <div class="qr-info">
-          <div class="qr-status" id="qrStatus" aria-live="polite">Đang chờ thanh toán...</div>
-          <div class="qr-details">
-            <div class="qr-detail-row">
-              <span class="qr-detail-label">Số tiền</span>
-              <span id="qrAmount" class="qr-amount-val"></span>
+        <!-- Left: Scan Stage -->
+        <div class="qr-stage">
+          <div class="qr-viewfinder">
+            <span class="vf-corner vf-tl" aria-hidden="true"></span>
+            <span class="vf-corner vf-tr" aria-hidden="true"></span>
+            <span class="vf-corner vf-bl" aria-hidden="true"></span>
+            <span class="vf-corner vf-br" aria-hidden="true"></span>
+            <div class="qr-quiet-zone">
+              <div id="qrSkeleton" class="qr-skeleton hidden" aria-hidden="true"></div>
+              <img id="qrImage" class="qr-img" alt="Mã VietQR thanh toán" />
+              <div id="qrExpiredOverlay" class="qr-expired-overlay hidden">
+                <span class="qr-expired-badge">Mã QR đã hết hạn</span>
+                <button id="btnRefreshQr" class="btn btn-primary btn-sm" type="button">Tạo mã QR mới</button>
+              </div>
             </div>
-            <div class="qr-detail-row">
-              <span class="qr-detail-label">Nội dung CK</span>
-              <span class="qr-memo-wrap">
-                <code id="qrMemo" class="qr-memo-code"></code>
-                <button id="btnCopyMemo" class="btn-copy-mini" type="button" title="Sao chép nội dung chuyển khoản">Sao chép</button>
+          </div>
+
+          <div class="qr-partner-strip">
+            <span class="partner-pill partner-vietqr">VietQR</span>
+            <span class="partner-sep">•</span>
+            <span class="partner-pill partner-napas">NAPAS 247</span>
+            <span class="partner-sep">•</span>
+            <span id="qrBankChip" class="partner-pill">MB Bank</span>
+          </div>
+
+          <div class="qr-timer-row">
+            <span class="qr-timer-label">Hiệu lực mã QR</span>
+            <strong id="qrCountdown" class="qr-countdown">15:00</strong>
+          </div>
+          <div class="qr-timer-track" aria-hidden="true">
+            <div id="qrTimerFill" class="qr-timer-fill" style="width: 100%"></div>
+          </div>
+
+          <div class="qr-stage-actions">
+            <button id="btnDownloadQr" class="btn btn-outline btn-sm" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Tải mã QR</span>
+            </button>
+            <a id="btnPayosLink" class="btn btn-outline btn-sm hidden" target="_blank" rel="noopener noreferrer">
+              <span>Cổng PayOS ↗</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Right: Bank Ledger & Copy Controls -->
+        <div class="qr-ledger">
+          <div class="qr-status" id="qrStatus" aria-live="polite">Đang chờ thanh toán...</div>
+
+          <div class="qr-ledger-card">
+            <div class="qr-ledger-row">
+              <span class="qr-ledger-label">Ngân hàng</span>
+              <span id="qrBankName" class="qr-ledger-val">MB Bank (Quân Đội)</span>
+            </div>
+            <div class="qr-ledger-row">
+              <span class="qr-ledger-label">Chủ tài khoản</span>
+              <span id="qrAccountName" class="qr-ledger-val qr-upper">TRAN DUY KHANG</span>
+            </div>
+            <div class="qr-ledger-row">
+              <span class="qr-ledger-label">Số tài khoản</span>
+              <span class="qr-copy-group">
+                <code id="qrAccountNo" class="qr-code-val">—</code>
+                <button id="btnCopyAcc" class="btn-copy-chip" type="button">Sao chép</button>
+              </span>
+            </div>
+            <div class="qr-ledger-row">
+              <span class="qr-ledger-label">Số tiền</span>
+              <span class="qr-copy-group">
+                <strong id="qrAmount" class="qr-amount-val">—</strong>
+                <button id="btnCopyAmount" class="btn-copy-chip" type="button">Sao chép</button>
+              </span>
+            </div>
+            <div class="qr-ledger-row qr-ledger-row-memo">
+              <span class="qr-ledger-label">Nội dung CK</span>
+              <span class="qr-copy-group">
+                <code id="qrMemo" class="qr-memo-code">—</code>
+                <button id="btnCopyMemo" class="btn-copy-chip" type="button">Sao chép</button>
               </span>
             </div>
           </div>
-          <p class="modal-note">Mở app ngân hàng bất kỳ quét mã QR, số tiền &amp; nội dung sẽ tự điền. Hệ thống tự cộng lượt ngay khi tiền vào.</p>
-          <a id="btnPayosLink" class="btn btn-outline qr-payos-link hidden" target="_blank" rel="noopener noreferrer">
-            Mở cổng thanh toán PayOS ↗
-          </a>
+
+          <p class="modal-note qr-guide-note">
+            Mở app ngân hàng bất kỳ và quét mã QR bên trái (hoặc chuyển khoản theo đúng thông tin trên). Hệ thống tự động cộng lượt trong 5–10 giây.
+          </p>
+
           <button id="btnDemoConfirm" class="btn btn-amber hidden" type="button">
             Xác nhận thanh toán thử (Demo)
           </button>
@@ -356,6 +479,6 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/assets/app.js?v=20261217_13"></script>
+  <script src="/assets/app.js?v=20261218_2"></script>
 </body>
 </html>

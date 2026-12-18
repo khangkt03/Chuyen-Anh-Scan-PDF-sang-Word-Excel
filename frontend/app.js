@@ -6,6 +6,9 @@ const state = {
   currentJobId: null,
   activeOrderCode: null,
   pollTimer: null,
+  qrTimer: null,
+  orderRequestSeq: 0,
+  selectedPackageId: null,
   packagesCache: null,
   lastFocusedEl: null,
   pdfPages: [],
@@ -42,6 +45,36 @@ function showToast(msg, type = "success") {
 
 const el = (id) => document.getElementById(id);
 
+async function safeFetchJson(url, options) {
+  const res = await fetch(url, options);
+  const raw = await res.text();
+  let data = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch (_) {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const serverDetail = data && typeof data.detail === "string" ? data.detail : "";
+    const msg = serverDetail || (
+      res.status >= 500
+        ? "Máy chủ đang bận hoặc vừa khởi động lại. Vui lòng thử lại sau vài giây."
+        : `Yêu cầu thất bại (HTTP ${res.status}).`
+    );
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  if (!data || typeof data !== "object") {
+    const err = new Error("Kết nối máy chủ bị gián đoạn trước khi trả dữ liệu. Vui lòng thử lại.");
+    err.status = res.status || 502;
+    throw err;
+  }
+  return data;
+}
+
 function headers(extra = {}) {
   const h = { ...extra };
   if (state.accountId) h["X-Account-Id"] = state.accountId;
@@ -52,8 +85,8 @@ function updateEngineBadge() {
   const active = Boolean(state.geminiKey || state.hasServerKey);
   el("engineDot").className = "dot " + (active ? "dot-green" : "dot-amber");
   el("engineLabel").textContent = active
-    ? "Vision AI (Chuẩn 99%)"
-    : "Offline VietOCR (Tiếng Việt + Bảng)";
+    ? "Vision AI (99%)"
+    : "Offline VietOCR";
   el("offlineNotice").classList.toggle("hidden", active);
 }
 
@@ -97,7 +130,7 @@ function renderAuthUI(data) {
   state.user = state.isAuthenticated ? { name: data.name || data.email, email: data.email, avatar: data.avatar_url } : null;
 
   if (el("creditLabel")) {
-    el("creditLabel").textContent = state.isAuthenticated ? "Lượt:" : "Lượt free (≤10 trang):";
+    el("creditLabel").textContent = state.isAuthenticated ? "Lượt:" : "Free (≤10 trang):";
   }
   syncCreditsUI(data.credits);
 
@@ -148,7 +181,7 @@ async function initTopbarGoogleButton() {
     topSlot.innerHTML = "";
     window.google.accounts.id.renderButton(topSlot, {
       theme: "outline",
-      size: "large",
+      size: "medium",
       text: "signin_with",
       shape: "pill",
     });
@@ -159,19 +192,26 @@ async function initTopbarGoogleButton() {
 }
 
 async function loadAccount() {
-  const res = await fetch("/api/account", { headers: headers() });
-  const data = await res.json();
-  state.accountId = data.account_id;
-  localStorage.setItem("fk_account_id", data.account_id);
-  state.hasServerKey = data.has_server_gemini_key;
-  renderAuthUI(data);
-  updateEngineBadge();
-  loadHistory();
-  loadLandingPricing();
+  try {
+    const data = await safeFetchJson("/api/account", { headers: headers() });
+    state.accountId = data.account_id;
+    localStorage.setItem("fk_account_id", data.account_id);
+    state.hasServerKey = data.has_server_gemini_key;
+    renderAuthUI(data);
+    updateEngineBadge();
+    loadHistory();
+    loadLandingPricing();
+  } catch (err) {
+    showToast(err.message || "Không tải được thông tin tài khoản.", "info");
+  }
 }
 
 function setFile(file) {
   if (!file) return;
+  if (state.sourceBlobUrl) {
+    URL.revokeObjectURL(state.sourceBlobUrl);
+    state.sourceBlobUrl = "";
+  }
   state.activeTaskId = null;
   state.selectedFile = file;
   el("dropEmpty").classList.add("hidden");
@@ -668,13 +708,11 @@ async function handleConvert() {
       if (pt) fd.append("page_to", pt);
     }
 
-    const startRes = await fetch("/api/convert/start", {
+    const startData = await safeFetchJson("/api/convert/start", {
       method: "POST",
       headers: headers(),
       body: fd,
     });
-    const startData = await startRes.json();
-    if (!startRes.ok) throw new Error(startData.detail || "Chuyển đổi thất bại");
 
     const taskId = startData.task_id;
     state.activeTaskId = taskId;
@@ -685,10 +723,21 @@ async function handleConvert() {
     el("statusMsg").textContent = `Đang chuyển đổi 0/${startData.total_pages} trang...`;
 
     let finalProg = null;
+    let pollRetry = 0;
     while (state.activeTaskId === taskId) {
-      const pRes = await fetch(`/api/convert/${taskId}/progress?after=${state.renderedPageCount}`);
-      const prog = await pRes.json();
-      if (!pRes.ok) throw new Error(prog.detail || "Mất kết nối tiến trình chuyển đổi");
+      let prog;
+      try {
+        prog = await safeFetchJson(`/api/convert/${taskId}/progress?after=${state.renderedPageCount}`);
+        pollRetry = 0;
+      } catch (pollErr) {
+        if ((!pollErr.status || pollErr.status >= 500) && pollRetry < 3) {
+          pollRetry += 1;
+          el("statusMsg").textContent = `Đang kết nối lại máy chủ (${pollRetry}/3)...`;
+          await new Promise((r) => setTimeout(r, pollRetry * 1000));
+          continue;
+        }
+        throw pollErr;
+      }
 
       applyProgressSnapshot(prog);
       if (prog.status === "running" || prog.status === "paused") {
@@ -736,9 +785,23 @@ async function handleConvert() {
     el("progressTime").textContent = formatDuration(performance.now() - state.convertStartMs);
     el("statusMsg").classList.add("error");
     el("statusMsg").textContent = err.message;
+    if (state.renderedPageCount === 0) {
+      const container = el("docPreview");
+      if (container) {
+        container.innerHTML = `
+          <div class="doc-error-card" role="alert">
+            <div class="doc-error-title">Không thể hoàn tất chuyển đổi</div>
+            <p class="doc-error-msg">${escapeHtml(err.message)}</p>
+            <button id="btnRetryConvert" class="btn btn-outline btn-sm" type="button">Thử chuyển đổi lại</button>
+          </div>
+        `;
+        const retryBtn = el("btnRetryConvert");
+        if (retryBtn) retryBtn.onclick = () => handleConvert();
+      }
+    }
     if (err.message.includes("OUT_OF_FREE_TRIALS")) {
       state.pendingTopupPkg = "__open__";
-      openAuthModal("Hết lượt miễn phí.", btn);
+      openAuthModal("Đã hết 3 lượt miễn phí. Đăng nhập Google để nạp Xu tiếp tục.", btn);
     } else if (err.message.includes("Hết lượt")) {
       openTopupModal(null, btn);
     }
@@ -749,35 +812,40 @@ async function handleConvert() {
 }
 
 async function loadHistory() {
-  const res = await fetch("/api/jobs", { headers: headers() });
-  const data = await res.json();
-  const list = el("historyList");
-  if (!data.jobs || data.jobs.length === 0) {
-    list.innerHTML = `<p class="hint">Chưa có tài liệu nào được chuyển đổi trong phiên này.</p>`;
-    return;
-  }
-  list.innerHTML = "";
-  data.jobs.forEach((j) => {
-    const row = document.createElement("div");
-    row.className = "history-item";
-    row.innerHTML = `
-      <div>
-        <div class="history-title">${escapeHtml(j.filename)}</div>
-        <div class="history-meta">${escapeHtml(j.engine_used)} • ${j.page_count} trang</div>
-      </div>
-      <div class="download-group">
-        <a class="btn btn-emerald btn-sm" href="/api/jobs/${j.job_id}/download/docx">Word</a>
-        <a class="btn btn-outline btn-sm" href="/api/jobs/${j.job_id}/download/xlsx">Excel</a>
-      </div>
-    `;
-    list.appendChild(row);
-  });
+  try {
+    const data = await safeFetchJson("/api/jobs", { headers: headers() });
+    const list = el("historyList");
+    if (!data.jobs || data.jobs.length === 0) {
+      list.innerHTML = `<p class="hint">Chưa có tài liệu nào được chuyển đổi trong phiên này.</p>`;
+      return;
+    }
+    list.innerHTML = "";
+    data.jobs.forEach((j) => {
+      const row = document.createElement("div");
+      row.className = "history-item";
+      row.innerHTML = `
+        <div>
+          <div class="history-title">${escapeHtml(j.filename)}</div>
+          <div class="history-meta">${escapeHtml(j.engine_used)} • ${j.page_count} trang</div>
+        </div>
+        <div class="download-group">
+          <button class="btn btn-emerald btn-sm" type="button" data-fmt="docx">Word</button>
+          <button class="btn btn-outline btn-sm" type="button" data-fmt="xlsx">Excel</button>
+        </div>
+      `;
+      row.querySelectorAll("button[data-fmt]").forEach((dlBtn) => {
+        dlBtn.onclick = () => {
+          window.location.href = buildDownloadUrl(j.job_id, dlBtn.dataset.fmt);
+        };
+      });
+      list.appendChild(row);
+    });
+  } catch (_) {}
 }
 
 async function fetchPackages() {
   if (state.packagesCache) return state.packagesCache;
-  const res = await fetch("/api/packages");
-  state.packagesCache = await res.json();
+  state.packagesCache = await safeFetchJson("/api/packages");
   return state.packagesCache;
 }
 
@@ -786,17 +854,23 @@ async function loadLandingPricing() {
   const grid = el("landingPricingGrid");
   grid.innerHTML = "";
   data.packages.forEach((pkg) => {
+    const unitVnd = Math.round(pkg.amount_vnd / Math.max(1, pkg.credits));
+    const isTest = pkg.id === "test_2k";
+    const subNote = isTest
+      ? "Trải nghiệm quy trình chuyển khoản PayOS tự động thật."
+      : "Mở khóa PDF không giới hạn số trang.";
     const card = document.createElement("div");
-    card.className = "pricing-card" + (pkg.id === "pro" ? " featured" : "");
+    card.className = "pricing-card" + (pkg.id === "pro" ? " featured" : "") + (isTest ? " is-test" : "");
     card.innerHTML = `
       <div>
-        <span class="pricing-badge">${escapeHtml(pkg.badge)}</span>
+        <span class="pricing-badge${isTest ? " badge-test" : ""}">${escapeHtml(pkg.badge)}</span>
         <h3>${escapeHtml(pkg.name)}</h3>
         <div class="pricing-price">${pkg.amount_vnd.toLocaleString("vi-VN")}đ</div>
-        <div class="pricing-sub">${pkg.credits} lượt chuyển đổi giữ nguyên format</div>
+        <div class="pricing-meta">${pkg.credits} lượt • ~${unitVnd.toLocaleString("vi-VN")}đ/lượt</div>
+        <div class="pricing-sub">${subNote}</div>
       </div>
       <button class="btn ${pkg.id === "pro" ? "btn-primary" : "btn-outline"} btn-lg" type="button">
-        Mua gói qua VietQR
+        ${isTest ? "Test chuyển khoản 2K" : "Mua gói qua VietQR"}
       </button>
     `;
     const btn = card.querySelector("button");
@@ -832,6 +906,7 @@ function closeModal(modalId) {
   modal.setAttribute("hidden", "");
   if (modalId === "modalTopup") {
     clearInterval(state.pollTimer);
+    clearInterval(state.qrTimer);
   }
   if (state.lastFocusedEl && typeof state.lastFocusedEl.focus === "function" && document.contains(state.lastFocusedEl)) {
     state.lastFocusedEl.focus();
@@ -841,8 +916,7 @@ function closeModal(modalId) {
 
 async function fetchAuthConfig() {
   if (state.authConfig) return state.authConfig;
-  const res = await fetch("/api/auth/config");
-  state.authConfig = await res.json();
+  state.authConfig = await safeFetchJson("/api/auth/config");
   return state.authConfig;
 }
 
@@ -868,14 +942,15 @@ function loadGsiScript() {
 
 async function completeGoogleLogin(payload) {
   el("authErrorMsg").textContent = "";
-  const res = await fetch("/api/auth/google", {
-    method: "POST",
-    headers: headers({ "Content-Type": "application/json" }),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    el("authErrorMsg").textContent = data.detail || "Đăng nhập Google thất bại.";
+  let data;
+  try {
+    data = await safeFetchJson("/api/auth/google", {
+      method: "POST",
+      headers: headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    el("authErrorMsg").textContent = err.message || "Đăng nhập Google thất bại.";
     return;
   }
   state.accountId = data.account_id;
@@ -934,41 +1009,117 @@ async function openAuthModal(reasonMsg = null, triggerEl = null) {
 }
 
 async function handleLogout() {
-  const res = await fetch("/api/auth/logout", { method: "POST", headers: headers() });
-  const data = await res.json();
-  state.accountId = data.account_id;
-  localStorage.setItem("fk_account_id", data.account_id);
-  renderAuthUI(data);
-  loadHistory();
-  showToast("Đã đăng xuất tài khoản.", "info");
+  try {
+    const data = await safeFetchJson("/api/auth/logout", { method: "POST", headers: headers() });
+    state.accountId = data.account_id;
+    localStorage.setItem("fk_account_id", data.account_id);
+    renderAuthUI(data);
+    loadHistory();
+    showToast("Đã đăng xuất tài khoản.", "info");
+  } catch (err) {
+    showToast(err.message || "Đăng xuất thất bại.", "info");
+  }
+}
+
+function copyWithFeedback(btnEl, value, label) {
+  if (!btnEl) return;
+  btnEl.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(String(value || ""));
+      const prev = btnEl.dataset.origText || btnEl.textContent;
+      btnEl.dataset.origText = prev;
+      btnEl.textContent = "✓ Đã chép";
+      btnEl.classList.add("is-copied");
+      clearTimeout(btnEl._copyTimer);
+      btnEl._copyTimer = setTimeout(() => {
+        btnEl.textContent = prev;
+        btnEl.classList.remove("is-copied");
+      }, 2000);
+      showToast(`Đã sao chép ${label}: ${value}`, "success");
+    } catch (_) {}
+  };
+}
+
+function startQrCountdown(totalSec, onExpire) {
+  clearInterval(state.qrTimer);
+  const timerEl = el("qrCountdown");
+  const fillEl = el("qrTimerFill");
+  const endAt = Date.now() + totalSec * 1000;
+
+  const tick = () => {
+    const rem = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+    const mm = String(Math.floor(rem / 60)).padStart(2, "0");
+    const ss = String(rem % 60).padStart(2, "0");
+    if (timerEl) {
+      timerEl.textContent = `${mm}:${ss}`;
+      timerEl.classList.toggle("is-warning", rem > 0 && rem <= 120);
+    }
+    if (fillEl) {
+      fillEl.style.width = `${Math.max(0, (rem / totalSec) * 100).toFixed(1)}%`;
+      fillEl.classList.toggle("is-warning", rem > 0 && rem <= 120);
+    }
+    if (rem <= 0) {
+      clearInterval(state.qrTimer);
+      if (typeof onExpire === "function") onExpire();
+    }
+  };
+  tick();
+  state.qrTimer = setInterval(tick, 1000);
 }
 
 async function openTopupModal(preselectId = null, triggerEl = null) {
   if (!state.isAuthenticated) {
     state.pendingTopupPkg = preselectId || "__open__";
-    openAuthModal(null, triggerEl);
+    openAuthModal("Đăng nhập Google để nạp Xu và lưu lượt chuyển đổi.", triggerEl);
     return;
   }
-  openModal("modalTopup", triggerEl, el("packageSelect"));
+  openModal("modalTopup", triggerEl);
   const data = await fetchPackages();
   const sel = el("packageSelect");
+  const pillsWrap = el("packagePills");
   sel.innerHTML = "";
+  if (pillsWrap) pillsWrap.innerHTML = "";
+
+  const chosenId = preselectId || data.packages[0]?.id;
   data.packages.forEach((pkg) => {
     const opt = document.createElement("option");
     opt.value = pkg.id;
     opt.textContent = `${pkg.name} — ${pkg.amount_vnd.toLocaleString("vi-VN")}đ (+${pkg.credits} lượt)`;
     sel.appendChild(opt);
+
+    if (pillsWrap) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "qr-pkg-pill" + (pkg.id === chosenId ? " active" : "");
+      pill.dataset.pkgId = pkg.id;
+      pill.setAttribute("role", "radio");
+      pill.setAttribute("aria-checked", pkg.id === chosenId ? "true" : "false");
+      pill.innerHTML = `
+        <span class="qr-pkg-price">${pkg.amount_vnd.toLocaleString("vi-VN")}đ</span>
+        <span class="qr-pkg-credits">+${pkg.credits} lượt</span>
+      `;
+      pill.onclick = () => {
+        sel.value = pkg.id;
+        selectPackage(pkg.id, pill, data.allow_demo_payment);
+      };
+      pillsWrap.appendChild(pill);
+    }
   });
-  const chosenId = preselectId || data.packages[0]?.id;
+
   if (chosenId) {
     sel.value = chosenId;
-    selectPackage(chosenId, null, data.allow_demo_payment);
+    const activePill = pillsWrap?.querySelector(`[data-pkg-id="${chosenId}"]`) || null;
+    selectPackage(chosenId, activePill, data.allow_demo_payment);
   }
-  sel.onchange = () => selectPackage(sel.value, null, data.allow_demo_payment);
+  sel.onchange = () => {
+    const p = pillsWrap?.querySelector(`[data-pkg-id="${sel.value}"]`) || null;
+    selectPackage(sel.value, p, data.allow_demo_payment);
+  };
 }
 
 function showPaymentSuccess(d) {
   clearInterval(state.pollTimer);
+  clearInterval(state.qrTimer);
   syncCreditsUI(d.account_credits);
   el("qrBox").classList.add("hidden");
   const successBox = el("qrSuccessBox");
@@ -984,38 +1135,107 @@ function showPaymentSuccess(d) {
   showToast(`Thanh toán thành công! +${d.credits_to_add} lượt chuyển đổi.`, "success");
 }
 
-async function selectPackage(packageId, cardEl, allowDemo) {
-  if (cardEl) {
-    document.querySelectorAll(".pkg-card").forEach((c) => c.classList.remove("active"));
-    cardEl.classList.add("active");
-  }
+async function selectPackage(packageId, pillEl, allowDemo) {
+  state.selectedPackageId = packageId;
+  state.orderRequestSeq += 1;
+  const reqSeq = state.orderRequestSeq;
+
+  document.querySelectorAll(".qr-pkg-pill").forEach((c) => {
+    const active = c === pillEl || c.dataset.pkgId === packageId;
+    c.classList.toggle("active", active);
+    c.setAttribute("aria-checked", active ? "true" : "false");
+  });
+
   const successBox = el("qrSuccessBox");
   if (successBox) successBox.classList.add("hidden");
+  if (el("qrExpiredOverlay")) el("qrExpiredOverlay").classList.add("hidden");
 
-  const res = await fetch("/api/orders", {
-    method: "POST",
-    headers: headers({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ package_id: packageId }),
-  });
-  const order = await res.json();
-  state.activeOrderCode = order.order_code;
+  clearInterval(state.pollTimer);
+  clearInterval(state.qrTimer);
 
   el("qrBox").classList.remove("hidden");
-  el("qrImage").src = order.qr_url;
+  el("qrStatus").className = "qr-status";
+  el("qrStatus").textContent = "Đang tạo mã VietQR...";
+  el("qrImage").classList.add("hidden");
+  if (el("qrSkeleton")) el("qrSkeleton").classList.remove("hidden");
+  if (el("btnPayosLink")) el("btnPayosLink").classList.add("hidden");
+  if (el("qrAccountNo")) el("qrAccountNo").textContent = "—";
+  if (el("qrAmount")) el("qrAmount").textContent = "—";
+  if (el("qrMemo")) el("qrMemo").textContent = "—";
+
+  let order;
+  try {
+    order = await safeFetchJson("/api/orders", {
+      method: "POST",
+      headers: headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ package_id: packageId }),
+    });
+  } catch (err) {
+    if (reqSeq !== state.orderRequestSeq) return;
+    el("qrStatus").textContent = err.message || "Không tạo được đơn thanh toán.";
+    if (el("qrSkeleton")) el("qrSkeleton").classList.add("hidden");
+    return;
+  }
+  if (reqSeq !== state.orderRequestSeq) return;
+
+  state.activeOrderCode = order.order_code;
+  const img = el("qrImage");
+  img.onload = () => {
+    if (el("qrSkeleton")) el("qrSkeleton").classList.add("hidden");
+    img.classList.remove("hidden");
+  };
+  img.onerror = () => {
+    if (el("qrSkeleton")) el("qrSkeleton").classList.add("hidden");
+    img.classList.remove("hidden");
+  };
+  img.src = order.qr_url;
+
+  const bankName = order.bank_name || "MB Bank (Quân Đội)";
+  if (el("qrBankChip")) el("qrBankChip").textContent = bankName.split(" (")[0];
+  if (el("qrBankName")) el("qrBankName").textContent = bankName;
+  if (el("qrAccountName")) el("qrAccountName").textContent = order.account_name || "TRAN DUY KHANG";
+  if (el("qrAccountNo")) el("qrAccountNo").textContent = order.account_no || "0812414145";
   el("qrAmount").textContent = `${order.amount_vnd.toLocaleString("vi-VN")}đ`;
   el("qrMemo").textContent = order.transfer_memo;
   el("qrStatus").className = "qr-status";
-  el("qrStatus").textContent = "Đang chờ thanh toán...";
+  el("qrStatus").textContent = "Đang chờ thanh toán • Tự cộng 5–10s";
 
-  const copyBtn = el("btnCopyMemo");
-  if (copyBtn) {
-    copyBtn.onclick = async () => {
+  copyWithFeedback(el("btnCopyAcc"), order.account_no || "", "số tài khoản");
+  copyWithFeedback(el("btnCopyAmount"), String(order.amount_vnd || ""), "số tiền");
+  copyWithFeedback(el("btnCopyMemo"), order.transfer_memo || "", "nội dung CK");
+
+  const dlBtn = el("btnDownloadQr");
+  if (dlBtn) {
+    dlBtn.onclick = async () => {
+      const targetUrl = order.qr_download_url || order.qr_url;
       try {
-        await navigator.clipboard.writeText(order.transfer_memo || "");
-        showToast(`Đã sao chép nội dung CK: ${order.transfer_memo}`, "success");
-      } catch (_) {}
+        const res = await fetch(targetUrl);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `vietqr-${order.order_code}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("Đã tải ảnh mã VietQR về máy.", "success");
+      } catch (_) {
+        window.open(targetUrl, "_blank", "noopener");
+      }
     };
   }
+
+  const refreshBtn = el("btnRefreshQr");
+  if (refreshBtn) {
+    refreshBtn.onclick = () => selectPackage(state.selectedPackageId || packageId, null, allowDemo);
+  }
+
+  startQrCountdown(Number(order.expires_in_sec) || 900, () => {
+    clearInterval(state.pollTimer);
+    if (el("qrExpiredOverlay")) el("qrExpiredOverlay").classList.remove("hidden");
+    el("qrStatus").textContent = "Mã QR đã hết hạn — bấm Tạo mã mới";
+  });
 
   const payosLink = el("btnPayosLink");
   if (payosLink) {
@@ -1031,22 +1251,25 @@ async function selectPackage(packageId, cardEl, allowDemo) {
   if (allowDemo) {
     demoBtn.classList.remove("hidden");
     demoBtn.onclick = async () => {
-      const r = await fetch(`/api/orders/${order.order_code}/demo-confirm`, { method: "POST" });
-      const d = await r.json();
-      if (d.status === "PAID") {
-        showPaymentSuccess(d);
+      try {
+        const d = await safeFetchJson(`/api/orders/${order.order_code}/demo-confirm`, { method: "POST" });
+        if (d.status === "PAID") {
+          showPaymentSuccess(d);
+        }
+      } catch (err) {
+        showToast(err.message || "Xác nhận thử thất bại.", "info");
       }
     };
   }
 
-  clearInterval(state.pollTimer);
   state.pollTimer = setInterval(async () => {
     if (!state.activeOrderCode) return;
-    const r = await fetch(`/api/orders/${state.activeOrderCode}`);
-    const d = await r.json();
-    if (d.status === "PAID") {
-      showPaymentSuccess(d);
-    }
+    try {
+      const d = await safeFetchJson(`/api/orders/${state.activeOrderCode}`);
+      if (d.status === "PAID") {
+        showPaymentSuccess(d);
+      }
+    } catch (_) {}
   }, 2500);
 }
 
@@ -1142,7 +1365,7 @@ function buildDownloadUrl(jobId, fmt) {
 }
 
 function applyPreviewFont() {
-  const wp = el("wordPreview");
+  const wp = el("docPreview");
   if (!wp) return;
   wp.style.setProperty("--preview-font", `"${state.fontName}", "Times New Roman", serif`);
   if (state.fontSize && state.fontSize !== "auto") {
